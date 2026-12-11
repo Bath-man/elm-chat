@@ -988,7 +988,7 @@ function RoomPage({ roomId }: { roomId: string }) {
   const roomStatusRef = useRef<RoomMetadata["status"] | null>(null);
   const allowVideoTransferRef = useRef(false);
   const [videoState, setVideoState] = useState<VideoTransferState>({ phase: "idle", progress: 0 });
-  const [videoExpanded, setVideoExpanded] = useState(false);
+  const [videoPlayerVisible, setVideoPlayerVisible] = useState(false);
   const videoScope = useMemo(() => ({ roomId, sessionId }), [roomId, sessionId]);
   const { chatLogRef, awayFromLatest, newMessageCount, jumpToLatest, handleConversationScroll, preserveHistoryPosition } =
     useConversationScroll(visibleMessages, ready, conversationFind.open || concealment.hidden);
@@ -2630,17 +2630,17 @@ function RoomPage({ roomId }: { roomId: string }) {
   const inviteLink = invites.find((invite) => canShareInvite(invite, now));
   const showVideos = room?.disappearAfterReadSeconds == null && (localOnly || Boolean(room));
   return <main className="room-shell">
-    {localOnly && <p className="local-note" role="status">房间已失效，仍可查看已存记录和视频，不能继续分享。<a href="/">创建新房间</a></p>}
     {showVideos && <RoomVideos scope={videoScope} enabled canShare={!localOnly && keyReady && presence.count > 1}
-      transfer={videoTransfer} state={videoState} onExpandedChange={setVideoExpanded} />}
-    <header className={showVideos && videoExpanded ? "room-header room-header-video-expanded" : "room-header"}>
-      <div hidden={showVideos && videoExpanded}><h1>匿名聊天</h1><p className="room-subtitle">{!historyLoaded ? "正在读取本地记录…" : localOnly ? "仅本地记录 · 房间已失效" : !ready ? restoringSession ? t("restoringSession") : "正在连接…" : !keyReady ? connection : presence.count > 1 ? "对方在线 · 端到端加密" : "等待对方上线 · 端到端加密"}</p></div>
+      transfer={videoTransfer} state={videoState} onPlayerVisibilityChange={setVideoPlayerVisible} />}
+    <header className={showVideos && videoPlayerVisible ? "room-header room-header-with-player" : "room-header"}>
+      <div hidden={showVideos && videoPlayerVisible}><h1>匿名聊天</h1><p className="room-subtitle">{!historyLoaded ? "正在读取本地记录…" : localOnly ? "仅本地记录 · 房间已失效" : !ready ? restoringSession ? t("restoringSession") : "正在连接…" : !keyReady ? connection : presence.count > 1 ? "对方在线 · 端到端加密" : "等待对方上线 · 端到端加密"}</p></div>
       <div className="room-actions">
         <ThemeToggle />
         {!localOnly && isCreator && <button className="secondary-button" onClick={handleShareInvite} ref={inviteTriggerRef} disabled={!ready || presence.count >= 2}>邀请</button>}
         <button className="secondary-button" onClick={exitRoom}>退出房间</button>
       </div>
     </header>
+    {localOnly && <p className="local-note" role="status">房间已失效。<a href="/">创建新房间</a></p>}
     {!localOnly && interactionState.pin && <aside className="pinned-area" aria-label="共享置顶">
       <div className="pinned-bubble" style={{ backgroundColor: interactionState.pin.color, color: contrastColor(interactionState.pin.color) }}>
         <span className="pin-mark" aria-hidden="true">⌁</span><p>{interactionState.pin.text}</p>

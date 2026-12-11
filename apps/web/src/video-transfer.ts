@@ -1,6 +1,6 @@
 import { base64UrlToBytes, bytesToBase64Url, decryptText, encryptText, generateMessageId, sha256Base64Url } from "@elm-chat/crypto";
 import { type PeerVideoPacket } from "@elm-chat/shared";
-import { listVideos, readVideo, readVideoStorageGeneration, releaseVideo, reserveVideo, saveVideo, VideoReservationConflict, type SavedVideo, type VideoScope } from "./video-storage";
+import { readVideoStorageGeneration, releaseVideo, reserveVideo, saveVideo, VideoReservationConflict, type SavedVideo, type VideoScope } from "./video-storage";
 
 export const VIDEO_CHUNK_BYTES = 64 * 1024;
 export const VIDEO_MAX_BYTES = 25 * 1024 * 1024;
@@ -62,10 +62,22 @@ function validVideo(value: unknown): value is Video {
     Number.isSafeInteger(video.size) && video.size >= 12 && video.size <= VIDEO_MAX_BYTES &&
     typeof video.sha256 === "string" && /^[A-Za-z0-9_-]{43}$/.test(video.sha256);
 }
+async function snapshotMp4(file: File): Promise<ArrayBuffer> {
+  if (!file.name || file.name.length > 512) throw new Error("视频文件名过长");
+  if (file.size < 12 || file.size > VIDEO_MAX_BYTES) throw new Error("请选择不超过 25 MiB 的 MP4 视频");
+  let buffer: ArrayBuffer;
+  try { buffer = await file.arrayBuffer(); }
+  catch { throw new Error("无法读取所选视频，请重新选择；如果文件在云盘或相册中，请先下载到本机再上传。"); }
+  if (buffer.byteLength !== file.size) throw new Error("视频文件已变更，请重新选择后上传。");
+  checkMp4Header(buffer);
+  return buffer;
+}
+function checkMp4Header(buffer: ArrayBuffer) {
+  if (String.fromCharCode(...new Uint8Array(buffer, 4, 4)) !== "ftyp") throw new Error("视频格式无效，请选择 MP4 文件");
+}
 async function checkMp4(blob: Blob) {
   if (blob.size < 12 || blob.size > VIDEO_MAX_BYTES) throw new Error("请选择不超过 25 MiB 的 MP4 视频");
-  const header = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
-  if (String.fromCharCode(...header.subarray(4, 8)) !== "ftyp") throw new Error("视频格式无效，请选择 MP4 文件");
+  checkMp4Header(await blob.slice(0, 12).arrayBuffer());
 }
 
 /**
@@ -213,50 +225,27 @@ export class VideoTransfer {
     const id = generateMessageId(), attemptId = generateMessageId();
     this.preparing = { id, attemptId };
     try {
-      const storageGeneration = await this.captureStorageGeneration(generation);
+      // Read the picker-backed file immediately, once. Saving or later slicing the
+      // original File can lose access after picker reset, cloud eviction or edits.
+      const [buffer, storageGeneration] = await Promise.all([
+        snapshotMp4(file),
+        this.captureStorageGeneration(generation)
+      ]);
       if (storageGeneration === undefined) return;
-      this.preparing!.storageGeneration = storageGeneration;
-      if (!file.name || file.name.length > 512) throw new Error("视频文件名过长");
-      await checkMp4(file);
       if (generation !== this.generation) return;
+      this.preparing!.storageGeneration = storageGeneration;
+      const blob = new Blob([buffer], { type: "video/mp4" });
       await reserveVideo(this.options.scope, id, attemptId, storageGeneration);
       if (generation !== this.generation) { await releaseVideo(this.options.scope, id, attemptId); return; }
-      const sha256 = await sha256Base64Url(new Uint8Array(await file.arrayBuffer()));
+      const sha256 = await sha256Base64Url(new Uint8Array(buffer));
       if (generation !== this.generation) return;
-      const video = { id, name: file.name, size: file.size, sha256 };
-      await saveVideo(this.options.scope, video, file, attemptId);
+      const video = { id, name: file.name, size: blob.size, sha256 };
+      await saveVideo(this.options.scope, video, blob, attemptId);
       if (generation !== this.generation) return;
-      if (!await this.checkStorageGeneration(storageGeneration, generation)) return;
-      this.preparing = null;
-      this.startOffer(video, file, attemptId, context, storageGeneration);
-      await this.send(this.task!, { kind: "offer", attemptId, video });
-    } catch (cause) {
-      if (generation === this.generation) this.fail(message(cause), true);
-    } finally {
-      if (this.preparing?.attemptId === attemptId) this.releasePreparing();
-    }
-  }
-
-  async reshare(id: string): Promise<void> {
-    if (this.busy()) return;
-    const generation = this.generation;
-    const context = this.options.context();
-    if (!context) { this.emit({ phase: "error", progress: 0, error: "请等待对方上线并建立加密连接" }); return; }
-    this.emit({ phase: "preparing", direction: "sending", progress: 0 });
-    const attemptId = generateMessageId();
-    this.preparing = { id, attemptId };
-    try {
-      const storageGeneration = await this.captureStorageGeneration(generation);
-      if (storageGeneration === undefined) return;
-      this.preparing!.storageGeneration = storageGeneration;
-      const [videos, blob] = await Promise.all([listVideos(this.options.scope), readVideo(this.options.scope, id)]);
-      if (generation !== this.generation) return;
-      const video = videos.find(video => video.id === id);
-      if (!video || !blob) throw new Error("本地视频已被清理");
       if (!await this.checkStorageGeneration(storageGeneration, generation)) return;
       this.preparing = null;
       this.startOffer(video, blob, attemptId, context, storageGeneration);
-      await this.send(this.task!, { kind: "offer", attemptId, video: {id:video.id,name:video.name,size:video.size,sha256:video.sha256} });
+      await this.send(this.task!, { kind: "offer", attemptId, video });
     } catch (cause) {
       if (generation === this.generation) this.fail(message(cause), true);
     } finally {
@@ -266,7 +255,7 @@ export class VideoTransfer {
 
   private startOffer(video: Video, blob: Blob, attemptId: string, context: Context, storageGeneration: number) {
     const live = this.options.context();
-    if (live?.key !== context.key || live.peerId !== context.peerId || live.keyEpoch !== context.keyEpoch) throw new Error("连接已变更，视频已保存在本机，请重新分享");
+    if (live?.key !== context.key || live.peerId !== context.peerId || live.keyEpoch !== context.keyEpoch) throw new Error("连接已变更，视频已保存在本机");
     const task: Task = { video, blob, attemptId, context, direction: "sending", chunks: [], next: 0, accepted: false, generation: this.generation, storageGeneration, reservationOwner: generateMessageId() };
     this.task = task;
     this.arm(task);

@@ -1,7 +1,7 @@
 // Disposable loopback server with the production build. Requires ffmpeg and Playwright.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,9 +15,12 @@ let phase = 'fixture';
 const errors = [], videoFrames = [];
 const button = (page, name) => page.getByRole('button', {name, exact: true});
 const player = page => page.locator('video[aria-label="视频播放器"]');
+const dialog = page => page.getByRole('dialog', {name: '本房间视频'});
 const videoList = page => page.getByRole('list', {name: '本房间已保存视频'});
 const play = (page, name) => button(page, `播放：${name}`);
 const open = page => button(page, '本房间视频').click();
+const close = page => button(page, '关闭视频列表').click();
+const waitClosed = page => dialog(page).waitFor({state:'hidden'});
 async function newPage(context) {
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
@@ -37,20 +40,27 @@ async function createRoom(page) {
   await page.locator('.composer textarea:not([disabled])').waitFor();
 }
 async function select(page, name, buffer) {
-  await page.getByLabel('选择视频', {exact: true}).setInputFiles({name, mimeType:'video/mp4', buffer});
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page,'上传视频').click()]);
+  await chooser.setFiles({name, mimeType:'video/mp4', buffer});
 }
 async function share(from, to, name, buffer) {
   await select(from, name, buffer);
   await button(to, '接收视频').click();
-  await play(to, name).waitFor();
-  await play(from, name).waitFor();
+  for (const page of [to, from]) {
+    await open(page);
+    await play(page, name).waitFor();
+    assert.equal(await dialog(page).getByRole('button', {name:/^分享/}).count(), 0);
+    await close(page);
+  }
 }
 async function send(page, text) {
   await page.getByRole('textbox', {name:'消息', exact:true}).fill(text);
   await button(page, '发送').click();
 }
 async function startPlaying(page, name) {
+  if (!(await dialog(page).isVisible())) await open(page);
   await play(page, name).click();
+  await waitClosed(page);
   await player(page).evaluate(async element => {
     element.muted = true;
     element.loop = true;
@@ -71,13 +81,19 @@ try {
   const bobContext = await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
   const alice = await newPage(aliceContext), bob = await newPage(bobContext);
 
-  phase = 'create room and expand top video controls';
+  phase = 'create room and verify top video controls and accessible modal';
   await createRoom(alice);
   await button(alice,'邀请').click();
   await bob.goto(await alice.locator('#invite-link').inputValue());
   for (const page of [alice,bob]) {
     await page.getByText('对方在线 · 端到端加密',{exact:true}).waitFor();
+    await button(page,'上传视频').waitFor();
+    assert.equal(await button(page,'收起视频').count(),0);
+    assert.equal(await dialog(page).isVisible(),false);
     await open(page);
+    await dialog(page).waitFor();
+    await page.keyboard.press('Escape');
+    await waitClosed(page);
   }
 
   phase = 'encrypted sharing in both directions';
@@ -92,8 +108,18 @@ try {
   phase = 'third video never remounts or interrupts playing clips while chat stays available';
   const leftSrc = await startPlaying(alice,'alice-private-one.mp4');
   const rightSrc = await startPlaying(bob,'bob-private-two.mp4');
-  await select(alice,'third-private.mp4',clip);
+  const original = join(tmp, 'third-private.mp4');
+  await copyFile(fixture, original);
+  await alice.getByLabel('选择视频',{exact:true}).setInputFiles(original);
   await button(bob,'接收视频').waitFor();
+  assert.equal(await button(bob,'接收视频').evaluate(element => ({
+    toolbar: Boolean(element.closest('.room-videos > .video-toolbar')),
+    animation: getComputedStyle(element).animationName
+  })).then(value => value.toolbar && value.animation === 'video-attention'),true);
+  await bob.emulateMedia({reducedMotion:'reduce'});
+  assert.equal(await button(bob,'接收视频').evaluate(element => getComputedStyle(element).animationName),'none');
+  // The OS picker source disappears before consent; the stored and sent snapshot must still play.
+  await unlink(original);
   await alice.evaluate(() => {
     const originalSend = WebSocket.prototype.send;
     WebSocket.prototype.send = function (frame) {
@@ -109,18 +135,25 @@ try {
   await send(bob,'chat while sharing a new video');
   await alice.getByText('chat while sharing a new video',{exact:true}).waitFor();
   for (const [page, src] of [[alice,leftSrc],[bob,rightSrc]]) {
+    await open(page);
     await play(page,'third-private.mp4').waitFor();
     const active = await player(page).evaluate(element => ({src:element.src, interruptions:element.__interruptions, paused:element.paused}));
     assert.deepEqual(active,{src,interruptions:[],paused:false});
     await play(page,'third-private.mp4').click();
+    await waitClosed(page);
     await page.waitForFunction(previous => {
       const element = document.querySelector('video[aria-label="视频播放器"]');
       return element?.src && element.src !== previous && element.readyState >= 1;
     },src);
   }
+  await open(bob);
   await play(bob,'bob-private-two.mp4').click();
+  await waitClosed(bob);
+  await open(bob);
+  await open(alice);
   assert.equal(await play(bob,'bob-private-two.mp4').getAttribute('aria-pressed'), 'true');
   assert.equal(await play(alice,'third-private.mp4').getAttribute('aria-pressed'), 'true');
+  await close(alice);
 
   phase = 'video list survives reload and does not leak across rooms';
   await bob.reload();
@@ -157,6 +190,7 @@ try {
   const home = await newPage(aliceContext);
   await home.goto(origin.origin);
   await home.getByText('本地存储',{exact:true}).click();
+  await open(alice);
   await button(home,'清理 30 天前的视频').click();
   await button(home,'确认清理').click();
   await play(alice,'alice-private-one.mp4').waitFor({state:'detached'});
@@ -166,6 +200,8 @@ try {
   await button(home,'确认清理').click();
   await play(alice,'third-private.mp4').waitFor({state:'detached'});
   await play(bob,'third-private.mp4').waitFor();
+  await close(alice);
+  await close(bob);
   await alice.getByText('chat while sharing a new video',{exact:true}).waitFor();
 
   phase = 'expired room retains only local playback';
@@ -180,7 +216,8 @@ try {
   await button(bob,'查看本地记录').click();
   await open(bob);
   await play(bob,'third-private.mp4').waitFor();
-  assert.equal(await bob.getByLabel('选择视频',{exact:true}).isEnabled(),false);
+  await close(bob);
+  assert.equal(await button(bob,'上传视频').isEnabled(),false);
   await startPlaying(bob,'third-private.mp4');
   assert.deepEqual(errors,[]);
   console.log('PASS encrypted MP4 relay, independent playback, reload/expired room and room isolation, age/all cleanup (desktop and mobile-layout Chromium)');

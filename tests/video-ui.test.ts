@@ -9,6 +9,11 @@ describe('local video interface', () => {
   it('keeps a compact list entry without autoplay or an unnecessary player', () => {
     const html = renderToStaticMarkup(createElement(RoomVideos, { ...base, state: { phase: 'idle', progress: 0 } }));
     expect(html).toContain('aria-label="本房间视频"');
+    expect(html).toContain('aria-haspopup="dialog"');
+    expect(html).toContain('上传视频');
+    expect(html).not.toContain('收起视频');
+    expect(html).not.toContain('视频仅保存在此浏览器');
+    expect(html).not.toContain('视频接收请求');
     expect(html).not.toContain('<video');
     expect(html).not.toContain('autoplay');
   });
@@ -17,8 +22,9 @@ describe('local video interface', () => {
     expect(html).toContain('short.mp4');
     expect(html).toContain('接收视频');
     expect(html).toContain('拒绝视频');
-    expect(html).toContain('选择视频');
-    expect(html).toContain('最多 8 个');
+    expect(html).toContain('class="video-accept"');
+    expect(html.indexOf('视频接收请求')).toBeLessThan(html.indexOf('上传视频'));
+    expect(html.indexOf('接收视频')).toBeLessThan(html.indexOf('<dialog'));
   });
   it('does not expose video controls for rooms where storage is forbidden', () => {
     const html = renderToStaticMarkup(createElement(RoomVideos, { ...base, enabled: false, state: { phase: 'idle', progress: 0 } }));
@@ -39,15 +45,12 @@ describe('local video interface', () => {
 describe('explicit video playback', () => {
   it('calls native play only on request', async () => {
     const play = vi.fn().mockResolvedValue(undefined);
-    const blocked = vi.fn();
-    await requestVideoPlayback({ play }, blocked);
+    await requestVideoPlayback({ play });
     expect(play).toHaveBeenCalledOnce();
-    expect(blocked).not.toHaveBeenCalled();
   });
   it('falls back to native controls when a browser rejects deferred playback', async () => {
     const play = vi.fn().mockRejectedValue(new Error('NotAllowedError'));
-    const blocked = vi.fn();
-    await requestVideoPlayback({ play }, blocked);
-    expect(blocked).toHaveBeenCalledOnce();
+    await expect(requestVideoPlayback({ play })).resolves.toBeUndefined();
+    expect(play).toHaveBeenCalledOnce();
   });
 });

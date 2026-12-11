@@ -30,7 +30,7 @@ vi.mock("../apps/web/src/video-storage", () => {
   };
 });
 import { readVideoStorageGeneration, reserveVideo } from "../apps/web/src/video-storage";
-import { VideoTransfer, VIDEO_CHUNK_BYTES, VIDEO_EVENT_MAX_AGE_MS } from "../apps/web/src/video-transfer";
+import { VideoTransfer, VIDEO_CHUNK_BYTES, VIDEO_EVENT_MAX_AGE_MS, VIDEO_MAX_BYTES } from "../apps/web/src/video-transfer";
 
 function movie(size = VIDEO_CHUNK_BYTES * 3 + 5, name = "secret-film.mp4") {
   const data = new Uint8Array(size);
@@ -79,18 +79,85 @@ describe("encrypted video transfer", () => {
     expect(VIDEO_EVENT_MAX_AGE_MS).toBeLessThanOrEqual(120000);
   });
 
-  it("keeps the sender's saved copy on refusal and reshares without saving an extra item", async () => {
+  it("keeps the sender's saved copy on refusal", async () => {
     const {a,b} = await pair();
     await a.share(movie(100));
     await waitFor(()=>b.state.phase === "incoming");
     b.cancel();
     await waitFor(()=>a.state.phase === "error");
     expect(storage.items.size).toBe(1);
-    await a.reshare([...storage.items.values()][0].video.id);
+  });
+
+  it("snapshots a picker file once before storage and never retains its transient backing file", async () => {
+    const {a,b} = await pair();
+    const file = movie();
+    const originalBytes = await file.arrayBuffer();
+    const read = vi.spyOn(file, "arrayBuffer").mockResolvedValueOnce(originalBytes)
+      .mockRejectedValue(new DOMException("The requested file could not be read", "NotReadableError"));
+    const slice = vi.spyOn(file, "slice").mockImplementation(() => {
+      throw new DOMException("File permission expired", "NotReadableError");
+    });
+    vi.mocked(readVideoStorageGeneration).mockImplementationOnce(async () => {
+      expect(read).toHaveBeenCalledOnce();
+      return storage.generation;
+    });
+    await a.share(file);
     await waitFor(()=>b.state.phase === "incoming");
+    const senderCopy = [...storage.items.values()][0].blob;
+    expect(senderCopy).not.toBe(file);
+    expect(senderCopy).not.toBeInstanceOf(File);
+    expect(await senderCopy.arrayBuffer()).toEqual(originalBytes);
     await b.accept();
-    await waitFor(()=>a.state.phase === "complete");
+    await waitFor(()=>a.state.phase === "complete" && b.state.phase === "complete");
+    expect(read).toHaveBeenCalledOnce();
+    expect(slice).not.toHaveBeenCalled();
     expect(storage.items.size).toBe(2);
+    expect(await [...storage.items.values()][1].blob.arrayBuffer()).toEqual(originalBytes);
+  });
+
+  it("reports an actionable file access error without saving or sending a broken copy", async () => {
+    const {a,b,packets} = await pair();
+    const file = movie(100);
+    vi.spyOn(file, "arrayBuffer").mockRejectedValue(new DOMException(
+      "The requested file could not be read, typically due to permission problems", "NotReadableError"
+    ));
+    await a.share(file);
+    expect(a.state.phase).toBe("error");
+    expect(a.state.error).toContain("重新选择");
+    expect(a.state.error).toContain("下载到本机");
+    expect(a.state.error).not.toContain("The requested file");
+    expect(storage.items.size).toBe(0);
+    expect(storage.reservations.size).toBe(0);
+    expect(packets).toHaveLength(0);
+    expect(b.state.phase).toBe("idle");
+  });
+
+  it("checks the size limit before reading source file bytes", async () => {
+    const {a} = await pair();
+    const file = movie(100);
+    Object.defineProperty(file, "size", { value: VIDEO_MAX_BYTES + 1 });
+    const read = vi.spyOn(file, "arrayBuffer");
+    await a.share(file);
+    expect(a.state.error).toContain("25 MiB");
+    expect(read).not.toHaveBeenCalled();
+    expect(storage.items.size).toBe(0);
+  });
+
+  it("does not save a file snapshot that finishes after cancellation", async () => {
+    const {a,b,packets} = await pair();
+    const file = movie(100);
+    const bytes = await file.arrayBuffer();
+    let finish!: (value: ArrayBuffer) => void;
+    vi.spyOn(file, "arrayBuffer").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const pending = a.share(file);
+    a.cancel();
+    finish(bytes);
+    await pending;
+    expect(a.state.phase).toBe("error");
+    expect(storage.items.size).toBe(0);
+    expect(storage.reservations.size).toBe(0);
+    expect(packets).toHaveLength(0);
+    expect(b.state.phase).toBe("idle");
   });
 
   it("rejects invalid files and ignores packets from another peer or key epoch", async () => {
@@ -175,15 +242,10 @@ describe("encrypted video transfer", () => {
   it("fences preparation that crosses a clear-all before obtaining its reservation", async () => {
     const {a,b} = await pair();
     const file = movie(100);
-    const slice = file.slice.bind(file);
+    const read = file.arrayBuffer.bind(file);
     let resume!:()=>void;
     const gate = new Promise<void>(resolve=>{resume=resolve;});
-    vi.spyOn(file,"slice").mockImplementation((...args)=>{
-      const part = slice(...args);
-      const read = part.arrayBuffer.bind(part);
-      part.arrayBuffer = async()=>{await gate; return read();};
-      return part;
-    });
+    vi.spyOn(file,"arrayBuffer").mockImplementation(async()=>{await gate; return read();});
     const pending = a.share(file);
     await waitFor(()=>vi.mocked(readVideoStorageGeneration).mock.calls.length > 0);
     await new Promise(resolve=>setTimeout(resolve,10));
