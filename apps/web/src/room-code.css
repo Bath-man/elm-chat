@@ -1,0 +1,12 @@
+.room-code-entry { width: 100%; }
+.room-code-trigger { width: 100%; }
+.room-code-panel { display: flex; flex-direction: column; gap: 14px; border: 1px solid #ddd; border-radius: 12px; padding: 16px; margin-top: 12px; font-size: 13px; overflow-wrap: anywhere; }
+.room-code-panel h2 { font-size: 17px; }
+.room-code-panel form, .room-code-result { display: flex; flex-direction: column; gap: 10px; }
+.room-code-panel input { width: 100%; }
+.room-code-panel p { color: #666; }
+.room-code-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.room-code-actions button { flex: 1; }
+.room-code-enter { display: block; text-align: center; text-decoration: none; border: 1px solid; border-radius: 12px; padding: 10px 15px; }
+[data-theme=dark] .room-code-panel { border-color: #444; }
+[data-theme=dark] .room-code-panel p { color: #aaa; }

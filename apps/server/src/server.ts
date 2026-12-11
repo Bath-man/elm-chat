@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { resolve, extname, sep } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
-import { ROOM_ID_BYTES, type CreateRoomResponse } from "@elm-chat/shared";
+import { ROOM_CODE_TTL_MS, ROOM_ID_BYTES, type CreateRoomResponse, type RoomCodeResponse, type RoomInvite, type RoomMetadata } from "@elm-chat/shared";
 import { Room } from "./room.js";
 import type { RoomContext, RoomSocket } from "./room-runtime.js";
 import { MemoryMetadataStore } from "./storage.js";
@@ -18,7 +18,7 @@ function securityHeaders(res: ServerResponse) {
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
-  res.setHeader("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
+  res.setHeader("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
 }
 async function respond(res: ServerResponse, response: Response) {
   securityHeaders(res); res.statusCode = response.status;
@@ -62,12 +62,27 @@ type Entry = {
   room: Room; sockets: Set<Socket>; tail: Promise<unknown>;
   timer?: ReturnType<typeof setTimeout>; disposed: boolean;
 };
+type RoomCodePair = {
+  expiresAt: number;
+  first: string;
+  second?: string;
+  room: Promise<CreateRoomResponse>;
+  invite?: Promise<RoomInvite>;
+};
+
+function rateLimit(times: number[], limit: number, message: string) {
+  const now = Date.now();
+  while (times.length && times[0] <= now - 60_000) times.shift();
+  if (times.length >= limit) throw new HttpError(429, message);
+  times.push(now);
+}
 
 export function createChatServer(options: {
   store?: MemoryMetadataStore; publicDir: string;
   heartbeatMs?: number; joinTimeoutMs?: number;
 }) {
   const rooms = new Map<string, Promise<Entry>>();
+  const roomCodes = new Map<string, RoomCodePair>();
   const store = options.store ?? new MemoryMetadataStore();
   let closing = false;
   let closingTask: Promise<void> | undefined;
@@ -123,52 +138,131 @@ export function createChatServer(options: {
     });
     entry.tail = result.catch(() => {}); return result;
   }
-  async function roomRequest(id: string, path: string, req: IncomingMessage, payload?: unknown) {
+  async function roomRequest(
+    id: string, path: string, method: string, payload?: unknown, authorization?: string
+  ) {
     const entry = await entryFor(id, path === "/internal/bootstrap");
     return enqueue(id, entry, () => entry.room.fetch(new Request(`http://room${path}`, {
-      method: req.method, headers: req.headers.authorization ? {authorization:req.headers.authorization} : {},
-      ...(req.method === "POST" ? {body:JSON.stringify(payload ?? {})} : {})
+      method, headers: authorization ? { authorization } : {},
+      ...(method === "POST" ? { body: JSON.stringify(payload ?? {}) } : {})
     })));
   }
   // Bounded per-process creation limiter. No IP addresses or message bodies are logged/stored.
   const creationTimes: number[] = [];
+  const codeAttemptTimes: number[] = [];
+  function reserveRoomCreation() {
+    rateLimit(creationTimes, 60, "创建房间过于频繁，请稍后重试。");
+  }
+  async function makeRoom(url: URL, input: Record<string, unknown>): Promise<CreateRoomResponse> {
+    const now = Date.now();
+    const roomId = randomBytes(ROOM_ID_BYTES).toString("base64url");
+    const maxAgeMs = duration(input.maxAgeMs, null);
+    const output: CreateRoomResponse = {
+      roomId, roomUrl: `${url.origin}/c/${roomId}`, websocketPath: `/api/rooms/${roomId}/ws`,
+      creatorToken: randomBytes(32).toString("base64url"), createdAt: now,
+      expiresAt: maxAgeMs === null ? null : now + maxAgeMs, maxAgeMs,
+      inactivityTimeoutMs: duration(input.inactivityTimeoutMs, null),
+      disappearAfterReadSeconds: duration(input.disappearAfterReadSeconds, null)
+    };
+    const response = await roomRequest(roomId, "/internal/bootstrap", "POST", output);
+    if (!response.ok) throw new HttpError(response.status, "无法创建聊天房间，请重试。");
+    return output;
+  }
+  function pruneRoomCodes(now = Date.now()) {
+    for (const [key, pair] of roomCodes) {
+      if (pair.expiresAt <= now) roomCodes.delete(key);
+    }
+  }
+  async function resolveRoomCode(req: IncomingMessage, url: URL): Promise<Response> {
+    rateLimit(codeAttemptTimes, 180, "尝试次数过多，请稍后重试。");
+    const { matchKey, browserKey } = await body(req);
+    const isKey = (value: unknown): value is string =>
+      typeof value === "string" && value.length === 43 && /^[A-Za-z0-9_-]+$/.test(value);
+    if (!isKey(matchKey) || !isKey(browserKey)) throw new HttpError(400, "无效的暗号请求。");
+
+    const now = Date.now();
+    pruneRoomCodes(now);
+    let pair = roomCodes.get(matchKey);
+    if (!pair) {
+      reserveRoomCreation();
+      pair = {
+        expiresAt: now + ROOM_CODE_TTL_MS,
+        first: browserKey,
+        room: makeRoom(url, {})
+      };
+      roomCodes.set(matchKey, pair);
+    }
+    const isFirst = pair.first === browserKey;
+    if (!isFirst) {
+      if (pair.second && pair.second !== browserKey) {
+        throw new HttpError(409, "这个暗号已配对两人，请换一个新暗号。");
+      }
+      // Reserve only one guest across concurrent requests (including retries).
+      pair.second = browserKey;
+    }
+    let room: CreateRoomResponse;
+    try {
+      room = await pair.room;
+    } catch (error) {
+      if (roomCodes.get(matchKey) === pair) roomCodes.delete(matchKey);
+      throw error;
+    }
+
+    const { roomId, creatorToken } = room;
+    const checkActive = () => {
+      if (pair.expiresAt <= Date.now()) {
+        throw new HttpError(410, "这次暗号配对已过期，请重新约定一个暗号。");
+      }
+    };
+    checkActive();
+    const metadata = await roomRequest(roomId, "/internal/metadata", "GET");
+    if (!metadata.ok || ((await metadata.json()) as RoomMetadata).status !== "open") {
+      throw new HttpError(410, "这个暗号对应的房间已关闭，请换一个新暗号。");
+    }
+    const shared = { roomId, expiresAt: pair.expiresAt };
+    let result: RoomCodeResponse;
+    if (isFirst) {
+      result = { ...shared, creatorToken };
+    } else {
+      checkActive();
+      const invite = pair.invite ??= (async () => {
+        const response = await roomRequest(roomId, "/internal/invites/create", "POST", { creatorToken });
+        if (!response.ok) throw new HttpError(response.status, "无法生成进入链接，请重试。");
+        return (await response.json()) as RoomInvite;
+      })();
+      try {
+        result = { ...shared, inviteToken: (await invite).token };
+      } catch (error) {
+        if (pair.invite === invite) pair.invite = undefined;
+        throw error;
+      }
+    }
+    checkActive();
+    return json(result);
+  }
   async function api(req: IncomingMessage, url: URL): Promise<Response> {
     if (!sameOrigin(req)) throw new HttpError(403, "Cross-origin request denied.");
     ensureReady();
     if (url.pathname === "/api/growth" && req.method === "POST") return new Response(null,{status:204});
+    if (url.pathname === "/api/room-code" && req.method === "POST") return resolveRoomCode(req, url);
     if (url.pathname === "/api/rooms" && req.method === "POST") {
-      const now = Date.now();
-      while (creationTimes.length && creationTimes[0] < now - 60_000) creationTimes.shift();
-      if (creationTimes.length >= 60) throw new HttpError(429, "Too many rooms. Try again shortly.");
-      creationTimes.push(now);
-      const input = await body(req);
-      const roomId = randomBytes(ROOM_ID_BYTES).toString("base64url");
-      const maxAgeMs = duration(input.maxAgeMs, null);
-      const output: CreateRoomResponse = {
-        roomId, roomUrl: `${url.origin}/c/${roomId}`, websocketPath: `/api/rooms/${roomId}/ws`,
-        creatorToken: randomBytes(32).toString("base64url"), createdAt: now,
-        expiresAt: maxAgeMs === null ? null : now + maxAgeMs, maxAgeMs,
-        inactivityTimeoutMs: duration(input.inactivityTimeoutMs, null),
-        disappearAfterReadSeconds: duration(input.disappearAfterReadSeconds, null)
-      };
-      const response = await roomRequest(roomId,"/internal/bootstrap",req,output);
-      if (!response.ok) return response;
-      return json(output,201);
+      reserveRoomCreation();
+      return json(await makeRoom(url, await body(req)), 201);
     }
     const match = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9_-]{1,80})(?:\/(destroy|invites|invites\/revoke|ws))?$/);
     if (!match) return json({error:"Not found."},404);
     const [,id,action] = match;
-    if (!action && req.method === "GET") return roomRequest(id,"/internal/metadata",req);
+    if (!action && req.method === "GET") return roomRequest(id,"/internal/metadata","GET");
     if (action === "invites" && req.method === "GET") {
       if (!/^Bearer [A-Za-z0-9_-]+$/i.test(req.headers.authorization ?? "")) return json({error:"Unauthorized."},403);
-      return roomRequest(id,"/internal/invites",req);
+      return roomRequest(id,"/internal/invites","GET",undefined,req.headers.authorization);
     }
     if (req.method === "POST" && ["destroy","invites","invites/revoke"].includes(action)) {
       const input = await body(req);
       if (typeof input.creatorToken !== "string") throw new HttpError(400,"Creator capability required.");
       if (input.ttlMs !== undefined) duration(input.ttlMs,null);
       if (action === "invites/revoke" && typeof input.token !== "string") throw new HttpError(400,"Invite token required.");
-      return roomRequest(id,`/internal/${action === "invites" ? "invites/create" : action}`,req,input);
+      return roomRequest(id,`/internal/${action === "invites" ? "invites/create" : action}`,"POST",input);
     }
     return json({error:"Method not allowed."},405);
   }
@@ -257,6 +351,7 @@ export function createChatServer(options: {
     });
   });
   const heartbeat = setInterval(() => {
+    pruneRoomCodes();
     for (const ws of wss.clients) {
       if (ws.readyState === WebSocket.OPEN) {
         if (alive.get(ws) === false) { ws.terminate(); continue; }
@@ -271,6 +366,7 @@ export function createChatServer(options: {
       if (closingTask) return closingTask;
       closing = true;
       clearInterval(heartbeat);
+      roomCodes.clear();
       for (const ws of wss.clients) ws.terminate();
       closingTask = (async () => {
         const entries = await Promise.allSettled([...rooms.values()]);

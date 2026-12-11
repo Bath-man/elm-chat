@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { connect } from "node:net";
 import { randomBytes } from "node:crypto";
+import { ROOM_CODE_TTL_MS, type RoomCodeResponse } from "@elm-chat/shared";
 import { Room } from "../apps/server/src/room";
 import type { RoomSocket } from "../apps/server/src/room-runtime";
 import { createChatServer } from "../apps/server/src/server";
@@ -27,6 +28,14 @@ async function setup(store?: MemoryMetadataStore) {
 async function create(origin: string) {
   const res = await fetch(`${origin}/api/rooms`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   expect(res.status).toBe(201); return res.json();
+}
+function codeKey() { return randomBytes(32).toString("base64url"); }
+function pairByCode(origin: string, matchKey: string, browserKey: string, source?: string) {
+  return fetch(`${origin}/api/room-code`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(source ? { origin: source } : {}) },
+    body: JSON.stringify({ matchKey, browserKey })
+  });
 }
 function event(ws: WebSocket, type?: string): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -67,12 +76,113 @@ async function join(origin: string, room: any, creator: boolean, sessionId = cry
   return { ws, result: await next, sessionId, inviteToken };
 }
 describe("CloudBase-compatible Node runtime", () => {
+  it("gives concurrent code submissions separate credentials for one two-person room", async () => {
+    const { origin, store } = await setup();
+    const matchKey = codeKey(), participants = [codeKey(), codeKey()];
+    const responses = await Promise.all(participants.map(browser => pairByCode(origin, matchKey, browser)));
+    for (const response of responses) {
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+    }
+    const results: RoomCodeResponse[] = await Promise.all(responses.map(response => response.json()));
+    const host = results.find(result => result.creatorToken)!;
+    const guest = results.find(result => result.inviteToken)!;
+    expect(host).not.toHaveProperty("inviteToken");
+    expect(guest).not.toHaveProperty("creatorToken");
+    expect(guest.roomId).toBe(host.roomId);
+    expect(guest.expiresAt).toBe(host.expiresAt);
+    expect(Object.keys(store.snapshot())).toEqual([host.roomId]);
+    for (const key of [matchKey, ...participants]) {
+      expect(JSON.stringify(store.snapshot())).not.toContain(key);
+    }
+
+    const [hostJoin, guestJoin] = await Promise.all([
+      join(origin, host, true),
+      join(origin, guest, false, undefined, undefined, guest.inviteToken)
+    ]);
+    expect(hostJoin.result.type).toBe("joined");
+    expect(guestJoin.result.type).toBe("joined");
+    const repeats = await Promise.all(participants.map(browser => pairByCode(origin, matchKey, browser)));
+    expect(await Promise.all(repeats.map(response => response.json()))).toEqual(results);
+
+    const third = await pairByCode(origin, matchKey, codeKey());
+    expect(third.status).toBe(409);
+    expect(await third.text()).not.toContain(host.roomId);
+    const unrelated = await pairByCode(origin, codeKey(), participants[0]);
+    expect((await unrelated.json()).roomId).not.toBe(host.roomId);
+  });
+
+  it("lets only one new browser claim the code as a guest, even when submissions overlap", async () => {
+    const { origin } = await setup();
+    const matchKey = codeKey(), first = codeKey(), second = codeKey(), third = codeKey();
+    const host = await (await pairByCode(origin, matchKey, first)).json();
+    const candidates = [second, third, second, third];
+    const responses = await Promise.all(candidates.map(browser => pairByCode(origin, matchKey, browser)));
+    const winner = candidates[responses.findIndex(response => response.status === 200)];
+    const invited: string[] = [];
+    for (const [index, response] of responses.entries()) {
+      if (candidates[index] === winner) {
+        expect(response.status).toBe(200);
+        const guest = await response.json();
+        expect(guest.roomId).toBe(host.roomId);
+        invited.push(guest.inviteToken);
+      } else {
+        expect(response.status).toBe(409);
+      }
+    }
+    expect(invited).toHaveLength(2);
+    expect(invited[0]).toBe(invited[1]);
+  });
+
+  it("stops issuing links to a destroyed code room and expires pairing independently of the room", async () => {
+    const { origin } = await setup();
+    const matchKey = codeKey(), first = codeKey(), next = codeKey();
+    const host = await (await pairByCode(origin, matchKey, first)).json();
+    const openRoom = await (await pairByCode(origin, codeKey(), first)).json();
+    const destroyed = await fetch(`${origin}/api/rooms/${host.roomId}/destroy`, {
+      method: "POST", body: JSON.stringify({ creatorToken: host.creatorToken })
+    });
+    expect(destroyed.status).toBe(200);
+    expect((await pairByCode(origin, matchKey, next)).status).toBe(410);
+
+    vi.setSystemTime(host.expiresAt + 1);
+    const before = Date.now();
+    const replacement = await (await pairByCode(origin, matchKey, next)).json();
+    expect(replacement.roomId).not.toBe(host.roomId);
+    expect(replacement.expiresAt).toBeGreaterThanOrEqual(before + ROOM_CODE_TTL_MS);
+    expect(replacement.expiresAt).toBeLessThanOrEqual(Date.now() + ROOM_CODE_TTL_MS);
+    const metadata = await (await fetch(`${origin}/api/rooms/${openRoom.roomId}`)).json();
+    expect(metadata.status).toBe("open");
+  });
+
+  it("rejects malformed, cross-site and rate-limited code requests without creating rooms", async () => {
+    const { origin, store } = await setup();
+    expect((await pairByCode(origin, "raw passphrase", codeKey())).status).toBe(400);
+    expect((await pairByCode(origin, codeKey(), codeKey(), "https://other.example")).status).toBe(403);
+    let last = 0;
+    for (let index = 0; index < 180; index++) {
+      const response = await pairByCode(origin, codeKey(), "invalid");
+      last = response.status;
+      await response.text();
+    }
+    expect(last).toBe(429);
+    expect(store.snapshot()).toEqual({});
+  });
+
   it("permits only local blob image previews without allowing remote image hosts", async () => {
     const { origin } = await setup();
     const response = await fetch(`${origin}/healthz`);
     const policy = response.headers.get('content-security-policy')!;
     expect(policy).toContain("img-src 'self' data: blob:");
     expect(policy).not.toContain("img-src *");
+  });
+
+  it("allows saved video blob URLs without opening media to other origins", async () => {
+    const { origin } = await setup();
+    const response = await fetch(`${origin}/healthz`);
+    const policy = response.headers.get("content-security-policy")!;
+    expect(policy.split(";").map(directive => directive.trim()).filter(directive => directive.startsWith("media-src")))
+      .toEqual(["media-src 'self' blob:"]);
   });
 
   it("is immediately ready without a lease or database and has no handoff endpoint", async () => {

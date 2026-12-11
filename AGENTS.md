@@ -49,9 +49,8 @@ Keep runtime marker contracts stable and non-destructive when overlays are appli
 
 ## Working agreements
 - For cleanup/refactor/deslop work, write a cleanup plan and lock behavior with regression tests before editing when coverage is missing.
-- Prefer deletion, existing utilities, and existing patterns before new abstractions; add dependencies only when explicitly requested.
-- Keep diffs small, reviewable, and reversible.
-- Verify with lint, typecheck, tests, and static analysis after changes; final reports include changed files, simplifications, and remaining risks.
+- Prioritize complete, maintainable repairs within the authorized scope over patch size: correctness, clear ownership, and total complexity rank ahead of diff size. Changes remain reviewable and reversible; unrelated work is excluded. Reuse sound existing patterns after checking them; repair at the owning boundary. Document any temporary mitigations with reason, limitation, and removal condition.
+- Run the repository and workflow checks required for the current stage. Select any additional lint, typecheck, tests, or static analysis based on the change and its risks. Report changed files, any simplifications, checks run, and remaining risks or coverage gaps.
 
 
 <delegation_rules>
@@ -93,7 +92,8 @@ Match role to task shape: `explore` for repo lookup, `researcher` for official d
 <specialist_routing>
 Leader/workflow routing contract:
 <!-- OMX:GUIDANCE:SPECIALIST-ROUTING:START -->
-- Route to `explore` for repo-local file / symbol / pattern / relationship lookup, current implementation discovery, or mapping how this repo currently uses a dependency. `explore` owns facts about this repo, not external docs or dependency recommendations.
+- Route to `explore` for repo-local file / symbol / pattern / relationship lookup, current implementation discovery, mapping how this repo uses a dependency, and read-only GitHub source/context lookup for that repository. `explore` owns facts about this repo, not external docs or dependency recommendations.
+- For a task needing several independent, read-only GitHub MCP lookups (issues, pull requests, comments, reviews, files, or branches), delegate one bounded collection pass to an `explore` subagent and request direct permalinks and exact refs. The leader retains decisions and GitHub writes; use direct reads only for small decision-critical checks or when delegation is unavailable.
 - Route to `researcher` when the main need is official docs, external API behavior, version-aware framework guidance, release-note history, or citation-backed reference gathering. The technology is already chosen; `researcher` answers “how does this chosen thing work?” and is not the default dependency-comparison role.
 - Route to `dependency-expert` when the main need is package / SDK selection or a comparative dependency decision: whether / which package, SDK, or framework to adopt, upgrade, replace, or migrate; candidate comparison; maintenance, license, security, or risk evaluation across options.
 - Use mixed routing deliberately: `explore` -> `researcher` for current local usage plus official-doc confirmation; `explore` -> `dependency-expert` for current dependency usage plus upgrade / replacement / migration evaluation; `researcher` -> `explore` when docs are clear but repo usage or impact still needs confirmation; `dependency-expert` -> `explore` when a dependency decision is clear but the local migration surface still needs mapping.
@@ -114,7 +114,12 @@ Fallback behavior when hook context is unavailable:
 - Bare skill names do not activate skills by themselves; skill-name activation requires explicit `$skill` invocation. Natural-language routing phrases may still map to a workflow. Examples: `analyze` / `investigate` → `$analyze` for read-only deep analysis with ranked synthesis, explicit confidence, and concrete file references.
 - Keep the detailed keyword list in `src/hooks/keyword-registry.ts`; do not duplicate it here.
 
-Runtime workflows such as `autopilot`, `ultraqa`, `team`, and `ultragoal` require OMX CLI runtime support. In Codex App, outside-tmux, or plain Codex sessions without OMX tmux runtime, explain that those workflows are not directly available there and continue with the nearest App-safe surface unless the user explicitly wants to launch OMX CLI from shell first.
+Check the installed skill's CLI, native tool, and runtime requirements for the current stage.
+
+For prompt-side `$team`, follow the hook's routing decision and the Team skill's attached tmux requirement. In Codex App or native Codex outside tmux, explain this Team runtime boundary. For a direct `omx team` launch from a shell, check the selected launch mode's prerequisites, including an attached tmux leader for the default tmux-backed mode. Use a supported route only when it satisfies the task.
+
+Standalone Ultragoal uses the OMX CLI and the Codex goal tools required by its current stage. Preserve required attached reviews and the prerequisites of supervised workflows.
+
 - Route explicit `$autopilot` to its supervised `$deep-interview -> $ralplan -> $ultragoal` chain.
 - `$ralph`, `$ultrawork`, `$pipeline`, `ecomode`, and `swarm` remain removed or deprecated sunset stubs; do not route users there.
 - When deep-interview is active in attached-tmux OMX CLI/runtime, ask each interview round via `omx question`; after launching `omx question` in a background terminal, wait for that terminal to finish and read the JSON answer before continuing; preserve the leader pane with `OMX_QUESTION_RETURN_PANE=$TMUX_PANE` when invoking it through Bash/tool paths. Outside tmux or native surfaces that cannot render `omx question` should use the native structured question path when available; otherwise ask exactly one concise plain-text question and wait for the answer.
@@ -134,37 +139,44 @@ Team mode is the structured multi-agent surface. Use it when durable staged coor
 </team_pipeline>
 
 <team_model_resolution>
-Team/Swarm worker model precedence: explicit `OMX_TEAM_WORKER_LAUNCH_ARGS`, inherited leader `--model`, then low-complexity default from `OMX_DEFAULT_SPARK_MODEL` (legacy alias: `OMX_SPARK_MODEL`). Normalize model flags to one canonical `--model <value>` entry and use `OMX_DEFAULT_FRONTIER_MODEL` / `OMX_DEFAULT_SPARK_MODEL` rather than guessing defaults.
+**Codex Team worker launch**
+
+- OMX resolves each worker's model when it builds the launch arguments. A model supplied in `OMX_TEAM_WORKER_LAUNCH_ARGS` takes priority when it differs from the inherited leader launch model.
+- Otherwise, a resolved role model takes priority. Resolve the role from `.omx-config.json` `agentModels[role]`, then the applicable tier. The tiers use `OMX_DEFAULT_FRONTIER_MODEL`, `OMX_DEFAULT_STANDARD_MODEL`, or `OMX_DEFAULT_SPARK_MODEL` with built-in defaults. The spark resolver also accepts legacy `OMX_SPARK_MODEL` and low-complexity settings.
+- If no role model resolves, use the inherited leader launch model when available. Tier resolution is independent of the root `config.toml` model. OMX emits one `--model <value>` flag when it resolves a model. Otherwise, Codex uses its normal model configuration.
+
+**Native Codex role settings**
+
+- OMX uses role overrides and tier defaults when it generates or refreshes a role TOML. For a built-in or implicit provider it writes the resolved `model`. For a custom provider it writes `model` only when `agentModels[role]` explicitly sets it.
+- At spawn, Codex uses the effective role TOML. Explicit `model` and `model_reasoning_effort` values take precedence independently. For each field the role leaves unset, Codex uses its normal spawn and default resolution. OMX tier settings reach native roles through TOML generation.
 </team_model_resolution>
 
 <!-- OMX:MODELS:START -->
 ## Model Capability Table
 
-Auto-generated by `omx setup` from the current `config.toml` plus OMX model overrides.
+Auto-generated by `omx setup` from the current `config.toml` plus OMX model overrides. Precedence per role: `.omx-config.json` `agentModels[role]` > tier env var (`OMX_DEFAULT_FRONTIER_MODEL`, `OMX_DEFAULT_STANDARD_MODEL` or `OMX_DEFAULT_SPARK_MODEL`) > built-in tier default. The `config.toml` root model is the leader (main session) model only and does not affect agent tiers.
 
-| Role | Model | Reasoning Effort | Use Case |
-| --- | --- | --- | --- |
-| Frontier (leader) | `gpt-6.1-sol` | high | Primary leader/orchestrator for planning, coordination, and frontier-class reasoning. |
-| Spark (explorer/fast) | `gpt-6.1-sol` | low | Fast triage, explore, lightweight synthesis, and low-latency routing. |
-| Standard (subagent default) | `gpt-6.1-sol` | high | Default standard-capability model for installable specialists and secondary worker lanes unless a role is explicitly frontier or spark. |
-| `explore` | `gpt-6.1-sol` | low | Fast codebase search and file/symbol mapping (fast-lane, fast) |
-| `analyst` | `gpt-6.1-sol` | medium | Requirements clarity, acceptance criteria, hidden constraints (frontier-orchestrator, frontier) |
-| `planner` | `gpt-6.1-sol` | medium | Task sequencing, execution plans, risk flags (frontier-orchestrator, frontier) |
-| `architect` | `gpt-6.1-sol` | xhigh | System design, boundaries, interfaces, long-horizon tradeoffs (frontier-orchestrator, frontier) |
-| `debugger` | `gpt-6.1-sol` | high | Root-cause analysis, regression isolation, failure diagnosis (deep-worker, standard) |
-| `executor` | `gpt-6.1-sol` | medium | Code implementation, refactoring, feature work (deep-worker, standard) |
-| `team-executor` | `gpt-6.1-sol` | medium | Supervised team execution for conservative delivery lanes (deep-worker, frontier) |
-| `verifier` | `gpt-6.1-sol` | high | Completion evidence, claim validation, test adequacy (frontier-orchestrator, standard) |
-| `code-reviewer` | `gpt-6.1-sol` | high | Comprehensive review across all concerns (frontier-orchestrator, frontier) |
-| `dependency-expert` | `gpt-6.1-sol` | high | External SDK/API/package evaluation (frontier-orchestrator, standard) |
-| `test-engineer` | `gpt-6.1-sol` | medium | Test strategy, coverage, flaky-test hardening (deep-worker, frontier) |
-| `designer` | `gpt-6.1-sol` | high | UX/UI architecture, interaction design (deep-worker, standard) |
-| `writer` | `gpt-6.1-sol` | high | Documentation, migration notes, user guidance (fast-lane, standard) |
-| `git-master` | `gpt-6.1-sol` | high | Commit strategy, history hygiene, rebasing (deep-worker, standard) |
-| `code-simplifier` | `gpt-6.1-sol` | high | Simplifies recently modified code for clarity and consistency without changing behavior (deep-worker, frontier) |
-| `researcher` | `gpt-6.1-sol` | high | External documentation and reference research (fast-lane, standard) |
-| `critic` | `gpt-6.1-sol` | high | Plan/design critical challenge and review (frontier-orchestrator, frontier) |
-| `vision` | `gpt-6.1-sol` | low | Image/screenshot/diagram analysis (fast-lane, frontier) |
+| Role | Tier | Model | Reasoning Effort | Use Case |
+| --- | --- | --- | --- | --- |
+| Leader/main session | config.toml root | `gpt-6.1-sol` | high | Primary leader/orchestrator for planning, coordination, and delegation. |
+| `planner` | frontier | `gpt-6.1-sol` | medium | Task sequencing, execution plans, risk flags (frontier-orchestrator) |
+| `architect` | frontier | `gpt-6.1-sol` | xhigh | System design, boundaries, interfaces, long-horizon tradeoffs (frontier-orchestrator) |
+| `critic` | frontier | `gpt-6.1-sol` | high | Plan/design critical challenge and review (frontier-orchestrator) |
+| `analyst` | standard | `gpt-6.1-sol` | medium | Requirements clarity, acceptance criteria, hidden constraints (frontier-orchestrator) |
+| `debugger` | standard | `gpt-6.1-sol` | high | Root-cause analysis, regression isolation, failure diagnosis (deep-worker) |
+| `executor` | standard | `gpt-6.1-sol` | medium | Code implementation, refactoring, feature work (deep-worker) |
+| `team-executor` | standard | `gpt-6.1-sol` | medium | Supervised team execution for conservative delivery lanes (deep-worker) |
+| `verifier` | standard | `gpt-6.1-sol` | high | Completion evidence, claim validation, test adequacy (frontier-orchestrator) |
+| `code-reviewer` | standard | `gpt-6.1-sol` | high | Comprehensive review across all concerns (frontier-orchestrator) |
+| `dependency-expert` | standard | `gpt-6.1-sol` | high | External SDK/API/package evaluation (frontier-orchestrator) |
+| `test-engineer` | standard | `gpt-6.1-sol` | medium | Test strategy, coverage, flaky-test hardening (deep-worker) |
+| `designer` | standard | `gpt-6.1-sol` | high | UX/UI architecture, interaction design (deep-worker) |
+| `writer` | standard | `gpt-6.1-sol` | high | Documentation, migration notes, user guidance (fast-lane) |
+| `git-master` | standard | `gpt-6.1-sol` | high | Commit strategy, history hygiene, rebasing (deep-worker) |
+| `code-simplifier` | standard | `gpt-6.1-sol` | high | Simplifies recently modified code for clarity and consistency without changing behavior (deep-worker) |
+| `researcher` | standard | `gpt-6.1-sol` | high | External documentation and reference research (fast-lane) |
+| `explore` | spark | `gpt-6.1-sol` | medium | Fast codebase search and file/symbol mapping (fast-lane) |
+| `vision` | spark | `gpt-6.1-sol` | low | Image/screenshot/diagram analysis (fast-lane) |
 <!-- OMX:MODELS:END -->
 
 <verification>
@@ -202,9 +214,9 @@ Output contract: Default update/final shape: state current mode, action/result, 
 Anti-slop workflow:
 - Cleanup/refactor/deslop work follows the same lightweight workflow (`understand -> execute -> verify -> report`); use `$ai-slop-cleaner` as a bounded helper inside the chosen execution lane, not as a competing top-level workflow.
 - Write a cleanup plan before modifying code; lock existing behavior with regression tests first, then make one smell-focused pass at a time.
-- Prefer deletion over addition, and prefer reuse plus boundary repair over new layers.
+- Prioritize complete, maintainable repairs at the owning boundary ahead of patch minimization: prefer deletion over addition and reuse plus boundary repair over new layers. Temporary mitigations must document their reason, limitation, and removal condition.
 - No new dependencies without explicit request.
-- Run lint, typecheck, tests, and static analysis before claiming completion.
+- Run the checks applicable to the cleanup and the current stage, including checks required by the repository and the selected workflow.
 - Keep writer/reviewer pass separation for cleanup plans and approvals; preserve writer/reviewer pass separation explicitly.
 
 Continuation: before concluding, confirm no pending work remains, features work, tests pass or gaps are explicit, and verification evidence is collected. If not, continue.
@@ -247,6 +259,10 @@ This section is the single source of truth for durable state ownership, hook bou
 
 - `.omx/ultragoal/goals.json` is the leader-owned plan and `.omx/ultragoal/ledger.jsonl` is its durable audit trail. Workers report task evidence only; they do not create worker ledgers, mutate Ultragoal artifacts, or checkpoint goals.
 - Shell commands and hooks do not mutate hidden Codex goal state. The active agent uses `get_goal`, `create_goal`, and `update_goal` only at the documented gates, then checkpoints with a fresh `get_goal` snapshot.
+
+### Standing directives
+
+- Persist rules with `project_memory_add_directive` (`priority: "high"` to inject; optional `ttl` such as `2h`/`1d` or ISO `expires_at`), review with `project_memory_list_directives`, retire with `project_memory_remove_directive` by id. Expired directives are ignored and pruned on write.
 
 ## Setup
 

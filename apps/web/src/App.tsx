@@ -68,6 +68,11 @@ import { decodeImage, encodeImage, readChatImage, ImageMessageAssembler, IMAGE_C
 import { ImagePreview } from "./ImagePreview";
 import { VirtualMessageList, type VirtualMessageNavigation } from "./VirtualMessageList";
 import { transcriptBatches } from "./transcript-sync";
+import { RoomVideos } from "./RoomVideos";
+import { VideoStorageSettings } from "./VideoStorageSettings";
+import { RoomCodeJoin } from "./RoomCodeJoin";
+import { subscribeToVideoStorage } from "./video-storage";
+import { VIDEO_EVENT_MAX_AGE_MS, VideoTransfer, type VideoTransferState } from "./video-transfer";
 
 type View = "landing" | "marketing" | "room";
 
@@ -830,13 +835,19 @@ function LandingPage() {
   return <main className="landing-shell">
     <div className="landing-heading"><p className="eyebrow">elm · 匿名聊天</p><ThemeToggle /></div>
     <h1>只与你，聊一会。</h1>
-    <p>无需注册。创建房间，把邀请链接发给另一个人。</p>
+    <p>无需注册。你们可以分享邀请链接，也可以用同一个暗号进房。</p>
     <button className="primary-button" disabled={creating} onClick={handleCreate}>
       {creating ? "正在创建…" : "创建聊天房间"}
     </button>
     {error && <p className="error-text" role="alert">{error}</p>}
+    <RoomCodeJoin saveCreator={(roomId, token) => {
+      // A host link has no invitation: its local creator capability must survive navigation.
+      window.localStorage.setItem(creatorTokenKey(roomId), token);
+      if (window.localStorage.getItem(creatorTokenKey(roomId)) !== token) throw new Error("无法保存房主身份");
+    }} />
     <p className="privacy-note">端到端加密 · 仅限两人 · 记录仅保存在本机<br />
       请勿在公用设备上使用；清理浏览器数据会删除本地记录。</p>
+    <VideoStorageSettings />
     <a className="source-link" href="/source.zip">项目源代码 · AGPL-3.0</a>
   </main>;
 }
@@ -975,12 +986,17 @@ function RoomPage({ roomId }: { roomId: string }) {
   // by the connection effect) can distinguish a live-room drop from an
   // already-closed room without reading a stale `room` value.
   const roomStatusRef = useRef<RoomMetadata["status"] | null>(null);
+  const allowVideoTransferRef = useRef(false);
+  const [videoState, setVideoState] = useState<VideoTransferState>({ phase: "idle", progress: 0 });
+  const [videoExpanded, setVideoExpanded] = useState(false);
+  const videoScope = useMemo(() => ({ roomId, sessionId }), [roomId, sessionId]);
   const { chatLogRef, awayFromLatest, newMessageCount, jumpToLatest, handleConversationScroll, preserveHistoryPosition } =
     useConversationScroll(visibleMessages, ready, conversationFind.open || concealment.hidden);
   const messageRef = useRef(new Map<string, AuthenticatedPeerEvent>());
   const pendingEnvelopesRef = useRef(new Map<string, { event: AuthenticatedPeerEvent; animate: boolean; recoverImageReplay?: boolean }>());
   const replayGuardRef = useRef<ReplayGuard | null>(null);
   const eventReplayGuardRef = useRef<ReplayGuard | null>(null);
+  const videoReplayGuardRef = useRef<ReplayGuard | null>(null);
   if (!replayGuardRef.current) {
     replayGuardRef.current = new ReplayGuard(
       10000,
@@ -994,6 +1010,9 @@ function RoomPage({ roomId }: { roomId: string }) {
       window.sessionStorage,
       replayStateKey(roomId, sessionId, "event")
     );
+  }
+  if (!videoReplayGuardRef.current) {
+    videoReplayGuardRef.current = new ReplayGuard(4096, window.sessionStorage, `elm-chat:video-replay:${roomId}:${sessionId}`);
   }
   const measuredInviteHandoffsRef = useRef(new Set<string>());
   const shouldRequestSyncRef = useRef(false);
@@ -1022,9 +1041,41 @@ function RoomPage({ roomId }: { roomId: string }) {
     // Signing yields to the browser; the connection may close before it finishes.
     if (socketRef.current !== socket || socket.readyState !== WebSocket.OPEN || !joinedRef.current || (isCurrent && !isCurrent())) return null;
     socket.send(JSON.stringify({ type: "peer_data", toSessionId, data }));
-    eventReplayGuardRef.current?.markLocal(data.eventId);
+    // Video packets are addressed only to the other participant; they cannot
+    // return through a transcript or the ordinary chat replay path.
+    if (payload.type !== "video_packet") eventReplayGuardRef.current?.markLocal(data.eventId);
     return data;
   }
+
+  function videoContext() {
+    if (!allowVideoTransferRef.current || !joinedRef.current || !keyReadyRef.current ||
+        socketRef.current?.readyState !== WebSocket.OPEN || roomStatusRef.current !== "open") return null;
+    const [peer] = [...peersRef.current.values()].filter(candidate => candidate.sessionId !== sessionId);
+    const keyEpoch = keyEpochRef.current;
+    const key = roomKeysRef.current.get(keyEpoch);
+    return peer && key && keyEpoch === membershipVersionRef.current ? { peerId: peer.sessionId, key, keyEpoch } : null;
+  }
+
+  const videoTransfer = useMemo(() => new VideoTransfer({
+    scope: videoScope,
+    context: videoContext,
+    onState: setVideoState,
+    async send(packet, peerId, isCurrent) {
+      const socket = socketRef.current;
+      const current = () => socket !== null && socketRef.current === socket && isCurrent();
+      if (!socket) return false;
+      // A video chunk must not add to an already congested chat connection.
+      while (current() && socket.readyState === WebSocket.OPEN && socket.bufferedAmount > 256 * 1024) {
+        await new Promise(resolve => window.setTimeout(resolve, 30));
+      }
+      return current() && Boolean(await sendPeerData(packet, peerId, current));
+    }
+  // The callbacks read connection refs; the scope is the only captured identity.
+  }), [videoScope]);
+
+  useEffect(() => subscribeToVideoStorage((change, generation) => {
+    if (change === "clear-all" && generation !== undefined) videoTransfer.onStorageCleared(generation);
+  }), [videoTransfer]);
 
   async function sendTranscript(peerId: string) {
     const transcript = [...messageRef.current.values()]
@@ -1105,6 +1156,7 @@ function RoomPage({ roomId }: { roomId: string }) {
     if (keyEpoch <= membershipVersionRef.current) return;
     membershipVersionRef.current = keyEpoch;
     keyReadyRef.current = false;
+    videoTransfer.reset();
     setKeyReady(false);
     setConnection(t("securing"));
     void rotateRoomKey(keyEpoch);
@@ -1112,6 +1164,7 @@ function RoomPage({ roomId }: { roomId: string }) {
 
   function clearRoomSecurityState(preserveSession = false, preserveBrowserData = false) {
     conversationFind.close();
+    videoTransfer.reset();
     setPreviewImage(null);
     imageAssemblerRef.current.clear();
     for (const [fileId, transfer] of incomingFilesRef.current) removeIncomingFile(fileId, transfer);
@@ -1458,6 +1511,7 @@ function RoomPage({ roomId }: { roomId: string }) {
         agreementPublicKeyRef.current = identity.agreementPublicKey;
         peerIdentityKeysRef.current.set(sessionId, identity.publicKey);
         roomStatusRef.current = metadata.status;
+        allowVideoTransferRef.current = metadata.disappearAfterReadSeconds === null;
         setRoom(metadata);
         if (metadata.status !== "open") {
           stopReconnecting();
@@ -1477,6 +1531,8 @@ function RoomPage({ roomId }: { roomId: string }) {
         }
         const socket = new WebSocket(wsUrl(`/api/rooms/${roomId}/ws`));
         socketRef.current = socket;
+        let videoVerification = Promise.resolve();
+        let queuedVideoPackets = 0;
 
         socket.addEventListener("open", () => {
           if (!connectionAllowed() || socketRef.current !== socket) return;
@@ -1500,6 +1556,7 @@ function RoomPage({ roomId }: { roomId: string }) {
           keyWorkGenerationRef.current += 1;
           joinedRef.current = false;
           keyReadyRef.current = false;
+          videoTransfer.reset();
           setKeyReady(false);
           if (!reconnectAllowed) return;
           if (isInviteGuest && closeEvent.code === 4403) {
@@ -1541,6 +1598,7 @@ function RoomPage({ roomId }: { roomId: string }) {
               safeStorageSet("local", reconnectTokenKey(roomId, sessionId), payload.reconnectToken);
             }
             joinedRef.current = true;
+            allowVideoTransferRef.current = payload.room.disappearAfterReadSeconds === null;
             reconnect.reset();
             clearSlowRetry();
             setCanRetryConnection(false);
@@ -1598,6 +1656,7 @@ function RoomPage({ roomId }: { roomId: string }) {
 
           if (payload.type === "peer_left") {
             peersRef.current.delete(payload.sessionId);
+            videoTransfer.reset();
             beginMembershipChange(payload.membershipVersion);
             startTransition(() =>
               setPresence((current) => {
@@ -1622,6 +1681,17 @@ function RoomPage({ roomId }: { roomId: string }) {
           }
 
           if (payload.type === "peer_data") {
+            if (payload.data?.payload?.type === "video_packet") {
+              // Verify data in wire order without holding up ordinary messages.
+              if (queuedVideoPackets >= 16) return;
+              queuedVideoPackets += 1;
+              videoVerification = videoVerification.then(async () => {
+                if (connectionAllowed() && socketRef.current === socket) {
+                  await handlePeerData(payload.fromSessionId, payload.data, socket);
+                }
+              }).catch(() => { videoTransfer.reset(); }).finally(() => { queuedVideoPackets -= 1; });
+              return;
+            }
             await handlePeerData(payload.fromSessionId, payload.data, socket);
             return;
           }
@@ -1748,6 +1818,12 @@ function RoomPage({ roomId }: { roomId: string }) {
         // Only sync recovery may reverify chat events; addEnvelope permits replayed
         // content exclusively for bounded image parts, never ordinary/state messages.
         if (recoverImageReplay && event.payload.type === "chat_message") { await verify(); return true; }
+        if (event.payload.type === "video_packet") {
+          const now = Date.now();
+          if (recoverImageReplay || event.targetSessionId !== sessionId ||
+              !Number.isSafeInteger(event.sentAt) || Math.abs(now - event.sentAt) >= VIDEO_EVENT_MAX_AGE_MS) return false;
+          return await videoReplayGuardRef.current!.accept(event.eventId, event.sentAt + VIDEO_EVENT_MAX_AGE_MS, verify);
+        }
         return await eventReplayGuardRef.current!.accept(event.eventId, null, verify);
       } catch {
         return false;
@@ -1814,6 +1890,13 @@ function RoomPage({ roomId }: { roomId: string }) {
     }
 
     async function handlePeerData(peerId: string, event: AuthenticatedPeerEvent, sourceSocket: WebSocket) {
+      if (event.payload.type === "video_packet") {
+        const context = videoContext();
+        if (context?.peerId !== peerId || event.payload.keyEpoch !== context.keyEpoch) return;
+        if (await verifyPeerEvent(event, peerId) && connectionAllowed() && socketRef.current === sourceSocket &&
+            videoContext()?.key === context.key) videoTransfer.receive(event.payload, peerId);
+        return;
+      }
       const verified = await verifyPeerEvent(event, peerId);
       if (!connectionAllowed() || socketRef.current !== sourceSocket || !joinedRef.current) return;
       if (!verified) {
@@ -1994,6 +2077,7 @@ function RoomPage({ roomId }: { roomId: string }) {
 
     return () => {
       active = false;
+      videoTransfer.reset();
       stopReconnecting();
       retryConnectionRef.current = null;
       stopConnectionRef.current = null;
@@ -2003,7 +2087,7 @@ function RoomPage({ roomId }: { roomId: string }) {
       socketRef.current?.close();
       for (const [fileId, transfer] of incomingFilesRef.current) removeIncomingFile(fileId, transfer);
     };
-  }, [creatorToken, inviteToken, roomId, roomSecret, sessionId]);
+  }, [creatorToken, inviteToken, roomId, roomSecret, sessionId, videoTransfer]);
 
   useEffect(() => {
     if (copyFeedback !== "success") {
@@ -2544,10 +2628,13 @@ function RoomPage({ roomId }: { roomId: string }) {
   const pending = historyLoaded && !localOnly ? pendingInteractions(messages.filter((m): m is HistoryMessage => !m.imported && m.kind === "text" && typeof m.plaintext === "string"), sessionId) : [];
   const pendingCount = messages.filter((message) => !message.imported && message.delivery === "pending").length;
   const inviteLink = invites.find((invite) => canShareInvite(invite, now));
+  const showVideos = room?.disappearAfterReadSeconds == null && (localOnly || Boolean(room));
   return <main className="room-shell">
-    {localOnly && <p className="local-note" role="status">房间已失效，本地记录仍保留；此处仅供查看、导入和导出。<a href="/">创建新房间</a></p>}
-    <header className="room-header">
-      <div><h1>匿名聊天</h1><p className="room-subtitle">{!historyLoaded ? "正在读取本地记录…" : localOnly ? "仅本地记录 · 房间已失效" : !ready ? restoringSession ? t("restoringSession") : "正在连接…" : !keyReady ? connection : presence.count > 1 ? "对方在线 · 端到端加密" : "等待对方上线 · 端到端加密"}</p></div>
+    {localOnly && <p className="local-note" role="status">房间已失效，仍可查看已存记录和视频，不能继续分享。<a href="/">创建新房间</a></p>}
+    {showVideos && <RoomVideos scope={videoScope} enabled canShare={!localOnly && keyReady && presence.count > 1}
+      transfer={videoTransfer} state={videoState} onExpandedChange={setVideoExpanded} />}
+    <header className={showVideos && videoExpanded ? "room-header room-header-video-expanded" : "room-header"}>
+      <div hidden={showVideos && videoExpanded}><h1>匿名聊天</h1><p className="room-subtitle">{!historyLoaded ? "正在读取本地记录…" : localOnly ? "仅本地记录 · 房间已失效" : !ready ? restoringSession ? t("restoringSession") : "正在连接…" : !keyReady ? connection : presence.count > 1 ? "对方在线 · 端到端加密" : "等待对方上线 · 端到端加密"}</p></div>
       <div className="room-actions">
         <ThemeToggle />
         {!localOnly && isCreator && <button className="secondary-button" onClick={handleShareInvite} ref={inviteTriggerRef} disabled={!ready || presence.count >= 2}>邀请</button>}

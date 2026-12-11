@@ -1,5 +1,6 @@
 export const ROOM_SECRET_BYTES = 32;
 export const ROOM_ID_BYTES = 16;
+export const ROOM_CODE_TTL_MS = 10 * 60 * 1000;
 export const AES_GCM_NONCE_BYTES = 12;
 export const KEY_VERSION = "v1";
 export const MESSAGE_PROTOCOL_VERSION = 3;
@@ -112,6 +113,12 @@ export interface CreateRoomResponse {
   disappearAfterReadSeconds: number | null;
   creatorToken: string;
 }
+
+/** expiresAt ends code matching, not the room or a previously issued invitation. */
+export type RoomCodeResponse = { roomId: string; expiresAt: number } & (
+  | { creatorToken: string; inviteToken?: never }
+  | { inviteToken: string; creatorToken?: never }
+);
 
 export interface RoomMetadata {
   roomId: string;
@@ -344,6 +351,14 @@ export interface PeerKeyRotation {
   nonce: string;
 }
 
+/** Metadata and chunks are both inside this encrypted, signed realtime packet. */
+export interface PeerVideoPacket {
+  type: "video_packet";
+  keyEpoch: number;
+  ciphertext: string;
+  nonce: string;
+}
+
 export type PeerDataEvent =
   | TranscriptSyncRequest
   | TranscriptSyncResponse
@@ -354,6 +369,7 @@ export type PeerDataEvent =
   | PeerFileChunk
   | PeerFileComplete
   | PeerFileCancel
+  | PeerVideoPacket
   | PeerKeyRotation;
 
 export function assertNever(value: never): never {

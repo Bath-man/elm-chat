@@ -1,0 +1,253 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deriveRoomKey, generateRoomSecret, decryptText, encryptText, sha256Base64Url, bytesToBase64Url, base64UrlToBytes } from "@elm-chat/crypto";
+import type { PeerVideoPacket } from "@elm-chat/shared";
+
+const storage = vi.hoisted(() => ({
+  items: new Map<string, { video: {id:string;name:string;size:number;sha256:string;savedAt:number}; blob: Blob }>(),
+  reservations: new Set<string>(),
+  generation: 0,
+}));
+vi.mock("../apps/web/src/video-storage", () => {
+  const itemKey = (scope: {roomId:string;sessionId:string}, id:string) => scope.roomId + "/" + scope.sessionId + "/" + id;
+  class VideoReservationConflict extends Error {}
+  return {
+    VideoReservationConflict,
+    readVideoStorageGeneration: vi.fn(async () => storage.generation),
+    reserveVideo: vi.fn(async (scope, id, attempt, expectedGeneration) => {
+      if (expectedGeneration !== undefined && expectedGeneration !== storage.generation) throw new Error("本地视频已被清理，请重新分享");
+      const prefix = itemKey(scope,id) + "/";
+      if ([...storage.reservations].some(key=>key.startsWith(prefix) && key !== prefix + attempt)) throw new VideoReservationConflict("此视频正在另一个页面接收");
+      storage.reservations.add(prefix + attempt);
+    }),
+    releaseVideo: vi.fn(async (scope, id, attempt) => { storage.reservations.delete(itemKey(scope,id) + "/" + attempt); }),
+    saveVideo: vi.fn(async (scope, video, blob, attempt) => {
+      const key = itemKey(scope, video.id);
+      if (!storage.reservations.delete(key + "/" + attempt)) throw new Error("视频保存已取消");
+      storage.items.set(key, { video: {...video,savedAt:Date.now()}, blob });
+    }),
+    listVideos: vi.fn(async scope => [...storage.items.entries()].filter(([key]) => key.startsWith(scope.roomId + "/" + scope.sessionId + "/")).map(([,v])=>v.video)),
+    readVideo: vi.fn(async (scope,id) => storage.items.get(itemKey(scope,id))?.blob),
+  };
+});
+import { readVideoStorageGeneration, reserveVideo } from "../apps/web/src/video-storage";
+import { VideoTransfer, VIDEO_CHUNK_BYTES, VIDEO_EVENT_MAX_AGE_MS } from "../apps/web/src/video-transfer";
+
+function movie(size = VIDEO_CHUNK_BYTES * 3 + 5, name = "secret-film.mp4") {
+  const data = new Uint8Array(size);
+  data.set([0,0,0,24,102,116,121,112,105,115,111,109]);
+  return new File([data], name, {type:"video/mp4"});
+}
+async function waitFor(predicate:()=>boolean) {
+  await vi.waitFor(() => expect(predicate()).toBe(true), {timeout:3000, interval:5});
+}
+const active: VideoTransfer[] = [];
+async function pair() {
+  const key = await deriveRoomKey(generateRoomSecret());
+  const packets: PeerVideoPacket[] = [];
+  let transform: ((packet:PeerVideoPacket)=>Promise<PeerVideoPacket>) | undefined;
+  const aContext = {peerId:"b",key,keyEpoch:1};
+  const bContext = {peerId:"a",key,keyEpoch:1};
+  let a!:VideoTransfer, b!:VideoTransfer;
+  a = new VideoTransfer({scope:{roomId:"room",sessionId:"a"},context:()=>aContext,
+    send:async(packet,peer,current)=> { if(!current()) return false; packets.push(packet); b.receive(transform ? await transform(packet) : packet,"a"); return true; },onState:()=>{}});
+  b = new VideoTransfer({scope:{roomId:"room",sessionId:"b"},context:()=>bContext,
+    send:async(packet,peer,current)=> { if(!current()) return false; packets.push(packet); a.receive(packet,"b"); return true; },onState:()=>{}});
+  active.push(a,b);
+  return {a,b,key,packets,aContext,bContext,setTransform:(value:typeof transform)=>{transform=value;}};
+}
+beforeEach(() => { vi.clearAllMocks(); storage.items.clear(); storage.reservations.clear(); storage.generation = 0; });
+afterEach(() => { active.splice(0).forEach(controller=>controller.reset()); vi.restoreAllMocks(); vi.useRealTimers(); });
+
+describe("encrypted video transfer", () => {
+  it("waits for acceptance, hides metadata, transfers bounded acknowledged chunks and saves both copies", async () => {
+    const {a,b,key,packets} = await pair();
+    await a.share(movie());
+    await waitFor(()=>b.state.phase === "incoming");
+    expect(storage.items.size).toBe(1);
+    expect(JSON.stringify(packets)).not.toContain("secret-film");
+    const offer = JSON.parse(await decryptText(key,packets[0].ciphertext,packets[0].nonce));
+    expect(offer.kind).toBe("offer");
+    expect(offer.video.name).toBe("secret-film.mp4");
+    await b.accept();
+    await waitFor(()=>a.state.phase === "complete" && b.state.phase === "complete");
+    expect(storage.items.size).toBe(2);
+    expect(storage.reservations.size).toBe(0);
+    for (const packet of packets) expect(JSON.stringify(packet).length).toBeLessThan(256*1024);
+    const records = [...storage.items.values()];
+    expect(await sha256Base64Url(new Uint8Array(await records[0].blob.arrayBuffer())))
+      .toBe(await sha256Base64Url(new Uint8Array(await records[1].blob.arrayBuffer())));
+    expect(VIDEO_EVENT_MAX_AGE_MS).toBeLessThanOrEqual(120000);
+  });
+
+  it("keeps the sender's saved copy on refusal and reshares without saving an extra item", async () => {
+    const {a,b} = await pair();
+    await a.share(movie(100));
+    await waitFor(()=>b.state.phase === "incoming");
+    b.cancel();
+    await waitFor(()=>a.state.phase === "error");
+    expect(storage.items.size).toBe(1);
+    await a.reshare([...storage.items.values()][0].video.id);
+    await waitFor(()=>b.state.phase === "incoming");
+    await b.accept();
+    await waitFor(()=>a.state.phase === "complete");
+    expect(storage.items.size).toBe(2);
+  });
+
+  it("rejects invalid files and ignores packets from another peer or key epoch", async () => {
+    const {a,b,key} = await pair();
+    await a.share(new File(["not a video"],"x.mp4",{type:"video/mp4"}));
+    expect(a.state.phase).toBe("error");
+    expect(storage.items.size).toBe(0);
+    const encrypted = await encryptText(key, JSON.stringify({kind:"offer",attemptId:crypto.randomUUID(),video:{id:crypto.randomUUID(),name:"x.mp4",size:100,sha256:"a".repeat(43)}}));
+    b.receive({type:"video_packet",keyEpoch:1,...encrypted},"stranger");
+    b.receive({type:"video_packet",keyEpoch:2,...encrypted},"a");
+    await new Promise(resolve=>setTimeout(resolve,30));
+    expect(b.state.phase).toBe("idle");
+  });
+
+  it("releases receiver reservations on reset without deleting existing saved copies", async () => {
+    const {a,b} = await pair();
+    await a.share(movie());
+    await waitFor(()=>b.state.phase === "incoming");
+    // Reset before sender can deliver data; delayed incoming data must not resurrect a task.
+    await b.accept();
+    b.reset();
+    await waitFor(()=>storage.reservations.size === 0);
+    expect(b.state.phase).toBe("idle");
+    expect(storage.items.size).toBe(1);
+  });
+
+  it("requires final hash integrity and does not save a corrupted receiver copy", async () => {
+    const {a,b,key,setTransform} = await pair();
+    await a.share(movie(100));
+    await waitFor(()=>b.state.phase === "incoming");
+    setTransform(async packet => {
+      const body = JSON.parse(await decryptText(key,packet.ciphertext,packet.nonce));
+      if (body.kind !== "chunk") return packet;
+      const bytes = base64UrlToBytes(body.data);
+      bytes[bytes.length-1] = 42;
+      body.data = bytesToBase64Url(bytes);
+      const encrypted = await encryptText(key,JSON.stringify(body));
+      return {...packet,ciphertext:encrypted.ciphertext,nonce:encrypted.nonce};
+    });
+    await b.accept();
+    await waitFor(()=>b.state.phase === "error");
+    expect(b.state.error).toContain("完整性");
+    expect(storage.items.size).toBe(1);
+    await waitFor(()=>storage.reservations.size === 0);
+  });
+
+  it("only sends one chunk until the receiver acknowledges it", async () => {
+    const key = await deriveRoomKey(generateRoomSecret());
+    const sent: PeerVideoPacket[] = [];
+    const context = {peerId:"b",key,keyEpoch:1};
+    const a = new VideoTransfer({scope:{roomId:"room",sessionId:"a"},context:()=>context,
+      send:async packet=>{sent.push(packet);return true;},onState:()=>{}});
+    active.push(a);
+    await a.share(movie());
+    const offer = JSON.parse(await decryptText(key,sent[0].ciphertext,sent[0].nonce));
+    const encrypted = await encryptText(key,JSON.stringify({kind:"accept",attemptId:offer.attemptId,id:offer.video.id}));
+    a.receive({type:"video_packet",keyEpoch:1,...encrypted},"b");
+    await waitFor(()=>sent.length === 2);
+    await new Promise(resolve=>setTimeout(resolve,30));
+    expect(sent).toHaveLength(2);
+    expect(JSON.parse(await decryptText(key,sent[1].ciphertext,sent[1].nonce)).kind).toBe("chunk");
+  });
+
+  it("a clear-all invalidated reservation cannot be recreated by late completion", async () => {
+    const {a,b,key,setTransform} = await pair();
+    await a.share(movie(100));
+    await waitFor(()=>b.state.phase === "incoming");
+    setTransform(async packet => {
+      const body = JSON.parse(await decryptText(key,packet.ciphertext,packet.nonce));
+      if (body.kind === "done") {
+        storage.items.clear();
+        storage.reservations.clear();
+      }
+      return packet;
+    });
+    await b.accept();
+    await waitFor(()=>b.state.phase === "error");
+    expect(b.state.error).toContain("已取消");
+    expect(storage.items.size).toBe(0);
+  });
+
+  it("fences preparation that crosses a clear-all before obtaining its reservation", async () => {
+    const {a,b} = await pair();
+    const file = movie(100);
+    const slice = file.slice.bind(file);
+    let resume!:()=>void;
+    const gate = new Promise<void>(resolve=>{resume=resolve;});
+    vi.spyOn(file,"slice").mockImplementation((...args)=>{
+      const part = slice(...args);
+      const read = part.arrayBuffer.bind(part);
+      part.arrayBuffer = async()=>{await gate; return read();};
+      return part;
+    });
+    const pending = a.share(file);
+    await waitFor(()=>vi.mocked(readVideoStorageGeneration).mock.calls.length > 0);
+    await new Promise(resolve=>setTimeout(resolve,10));
+    storage.generation++;
+    storage.items.clear(); storage.reservations.clear();
+    resume();
+    await pending;
+    expect(a.state.phase).toBe("error");
+    expect(storage.items.size).toBe(0);
+    expect(b.state.phase).toBe("idle");
+  });
+
+  it("ignores stale cleanup notifications for a new post-cleanup action", async () => {
+    const {a,b} = await pair();
+    storage.generation = 2;
+    let resume!:()=>void;
+    const gate = new Promise<void>(resolve=>{resume=resolve;});
+    vi.mocked(readVideoStorageGeneration).mockImplementationOnce(async()=>{
+      await gate;
+      return storage.generation;
+    });
+    const pending = a.share(movie(100));
+    // Broadcasts can arrive even before the new action's generation read resolves.
+    a.onStorageCleared(1);
+    a.onStorageCleared(2);
+    resume();
+    await pending;
+    await waitFor(()=>b.state.phase === "incoming");
+    a.onStorageCleared(1);
+    a.onStorageCleared(2);
+    expect(a.state.phase).toBe("offered");
+    storage.generation = 3;
+    a.onStorageCleared(3);
+    expect(a.state.phase).toBe("idle");
+  });
+
+  it("does not cancel a winning transfer when another local receiver loses its reservation", async () => {
+    const {a,b,key,packets} = await pair();
+    await a.share(movie());
+    await waitFor(()=>b.state.phase === "incoming");
+    const loserSent: PeerVideoPacket[] = [];
+    const loser = new VideoTransfer({scope:{roomId:"room",sessionId:"b"},context:()=>({peerId:"a",key,keyEpoch:1}),
+      send:async packet=>{loserSent.push(packet);return true;},onState:()=>{}});
+    active.push(loser);
+    loser.receive(packets[0],"a");
+    await waitFor(()=>loser.state.phase === "incoming");
+    await Promise.all([b.accept(),loser.accept()]);
+    await waitFor(()=>a.state.phase === "complete");
+    expect(loser.state.phase).toBe("error");
+    expect(loserSent).toHaveLength(0);
+    expect(storage.items.size).toBe(2);
+    const reservationOwners = vi.mocked(reserveVideo).mock.calls.filter(call=>call[0].sessionId === "b").map(call=>call[2]);
+    expect(new Set(reservationOwners).size).toBe(2);
+  });
+
+  it("times out pending offers without removing the persisted sender copy", async () => {
+    const context = {peerId:"b",key:await deriveRoomKey(generateRoomSecret()),keyEpoch:1};
+    vi.useFakeTimers();
+    const controller = new VideoTransfer({scope:{roomId:"room",sessionId:"a"},context:()=>context,send:async()=>true,onState:()=>{}});
+    active.push(controller);
+    await controller.share(movie(100));
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(controller.state.phase).toBe("error");
+    expect(controller.state.error).toContain("超时");
+    expect(storage.items.size).toBe(1);
+  });
+});
