@@ -4,7 +4,7 @@ export function canCompressVideo(): boolean {
   return typeof VideoDecoder !== 'undefined' && typeof VideoEncoder !== 'undefined';
 }
 
-/** Re-encode through WebCodecs (hardware accelerated where the browser supports it). */
+/** Re-encode through WebCodecs, letting the browser choose hardware or software codecs. */
 export async function compressVideo(file: File, options: {
   signal?: AbortSignal;
   onProgress?: (progress: number) => void;
@@ -28,7 +28,8 @@ export async function compressVideo(file: File, options: {
       video: {
         codec: 'avc', width: Math.max(2, Math.floor(width * scale / 2) * 2),
         height: Math.max(2, Math.floor(height * scale / 2) * 2),
-        bitrate: 1_500_000, hardwareAcceleration: 'prefer-hardware', forceTranscode: true
+        fit: 'contain',
+        bitrate: 1_500_000, hardwareAcceleration: 'no-preference', forceTranscode: true
       },
       audio: { codec: 'aac', bitrate: 96_000 }
     });

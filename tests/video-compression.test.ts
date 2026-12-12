@@ -69,15 +69,15 @@ describe("WebCodecs video compression", () => {
     [1920, 1080, 1280, 720],
     [1080, 1920, 720, 1280],
     [320, 240, 320, 240]
-  ])("encodes %ix%i at %ix%i with hardware preference and explicit bitrates", async (width, height, outWidth, outHeight) => {
+  ])("encodes %ix%i at %ix%i without requiring hardware codecs", async (width, height, outWidth, outHeight) => {
     media.getPrimaryVideoTrack.mockResolvedValue(track(width, height));
     fakeConversion();
     const onProgress = vi.fn();
     const { file, compressed } = await compressVideo(movie(), { onProgress });
     expect(media.init).toHaveBeenCalledWith(expect.objectContaining({
       video: {
-        codec: "avc", width: outWidth, height: outHeight, bitrate: 1_500_000,
-        hardwareAcceleration: "prefer-hardware", forceTranscode: true
+        codec: "avc", width: outWidth, height: outHeight, fit: "contain", bitrate: 1_500_000,
+        hardwareAcceleration: "no-preference", forceTranscode: true
       },
       audio: { codec: "aac", bitrate: 96_000 }
     }));
