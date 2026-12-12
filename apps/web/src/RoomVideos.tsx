@@ -293,6 +293,21 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   if (!enabled) return null;
   return <section className="room-videos" aria-label="房间视频">
     <div className="video-toolbar">
+      {incoming && <div className="video-incoming" role="group" aria-label="视频接收请求">
+        <p role="status" className="video-incoming-name" title={batch ? undefined : state.name}>{batch ? `收到 ${batch.total} 个视频` : state.name}</p>
+        {batch && <VideoRequestDetails label="批量接收的视频" names={batch.names} />}
+        <button type="button" className="video-accept" disabled={!canShare} onClick={() => void run(() => transfer.accept())}>{batch ? '接收全部视频' : '接收视频'}</button>
+        <button type="button" onClick={() => transfer.cancel()}>拒绝视频</button>
+      </div>}
+      {incomingSync && <div className="video-incoming" role="group" aria-label="视频同步请求">
+        <p role="status" className="video-incoming-name" title={incomingSync.kind === 'playback' ? incomingSync.video.name : undefined}>
+          {incomingSync.kind === 'playback' ? `进度同步 · ${Math.floor(incomingSync.currentTime / 60)}:${String(Math.floor(incomingSync.currentTime % 60)).padStart(2, '0')} · ${incomingSync.video.name}`
+            : syncRemovals ? `移除 ${syncRemovals.length} 个本机视频` : '正在核对视频…'}
+        </p>
+        {syncRemovals && syncRemovals.length > 0 && <VideoRequestDetails label="将移除的本机视频" names={syncRemovals.map(video => video.name)} />}
+        <button type="button" className="video-accept" disabled={!canShare || (incomingSync.kind === 'list' && !syncRemovals)} onClick={() => void run(() => transfer.acceptSync(acceptSync))}>{incomingSync.kind === 'list' ? '确认移除' : '接受同步'}</button>
+        <button type="button" onClick={() => void run(() => transfer.rejectSync())}>拒绝同步</button>
+      </div>}
       <div className="video-toolbar-controls">
         <button type="button" aria-label="本房间视频" aria-haspopup="dialog" aria-controls="room-video-list" onClick={openList}>本房间视频 <span aria-hidden="true">{videos.length}/{MAX_SAVED_VIDEOS}</span></button>
         <button type="button" disabled={uploadDisabled}
@@ -343,21 +358,6 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
           setExpanded(!playerVisible);
         }}>{playerVisible ? '收起' : '展开'}</button>
       </div>
-      {incoming && <div className="video-incoming" role="group" aria-label="视频接收请求">
-        <p role="status" className="video-incoming-name" title={batch ? undefined : state.name}>{batch ? `收到 ${batch.total} 个视频` : state.name}</p>
-        {batch && <VideoRequestDetails label="批量接收的视频" names={batch.names} />}
-        <button type="button" className="video-accept" disabled={!canShare} onClick={() => void run(() => transfer.accept())}>{batch ? '接收全部视频' : '接收视频'}</button>
-        <button type="button" onClick={() => transfer.cancel()}>拒绝视频</button>
-      </div>}
-      {incomingSync && <div className="video-incoming" role="group" aria-label="视频同步请求">
-        <p role="status" className="video-incoming-name" title={incomingSync.kind === 'playback' ? incomingSync.video.name : undefined}>
-          {incomingSync.kind === 'playback' ? `进度同步 · ${Math.floor(incomingSync.currentTime / 60)}:${String(Math.floor(incomingSync.currentTime % 60)).padStart(2, '0')} · ${incomingSync.video.name}`
-            : syncRemovals ? `移除 ${syncRemovals.length} 个本机视频` : '正在核对视频…'}
-        </p>
-        {syncRemovals && syncRemovals.length > 0 && <VideoRequestDetails label="将移除的本机视频" names={syncRemovals.map(video => video.name)} />}
-        <button type="button" className="video-accept" disabled={!canShare || (incomingSync.kind === 'list' && !syncRemovals)} onClick={() => void run(() => transfer.acceptSync(acceptSync))}>{incomingSync.kind === 'list' ? '确认移除' : '接受同步'}</button>
-        <button type="button" onClick={() => void run(() => transfer.rejectSync())}>拒绝同步</button>
-      </div>}
     </div>
     {transferBusy && !incoming && <div className="video-transfer-status">
       <div role="status">
