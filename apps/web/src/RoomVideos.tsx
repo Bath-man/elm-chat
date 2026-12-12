@@ -95,7 +95,8 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   const sync = state.sync;
   const playbackId = state.playback?.id;
   const playbackRole = state.playback?.role;
-  const remote = state.playback?.remote;
+  // The host publishes local controls; only the follower may apply remote state.
+  const remote = playbackRole === 'follower' ? state.playback?.remote : undefined;
   const remoteVideo = remote && videos.find(video => video.id === remote.video.id && video.sha256 === remote.video.sha256);
   const incomingSync = sync?.phase === 'incoming' ? sync.request : undefined;
   const syncRemovals = removalPreview?.request === incomingSync ? removalPreview?.videos : undefined;
@@ -221,7 +222,7 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   // Selecting a new local copy may take longer than receiving the next state.
   // Once its metadata is ready, apply only the current state from the host.
   useEffect(() => {
-    if (!remote || playbackRole !== 'follower') return;
+    if (!remote) return;
     if (!remoteVideo || selectedId !== remoteVideo.id) {
       player.current?.pause();
       pendingPlay.current = undefined;
@@ -230,7 +231,7 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
       return;
     }
     if (player.current && player.current.readyState >= 1) applyRemotePlayback(player.current, remote);
-  }, [playbackRole, remote, remoteVideo, selectedId, url]);
+  }, [remote, remoteVideo, selectedId, url]);
 
   useEffect(() => { setPlaybackBlocked(undefined); }, [playbackId, url]);
 
@@ -267,8 +268,8 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
     try {
       if (!Number.isFinite(video.duration) || video.duration <= 0) throw new Error('无法读取视频的播放进度');
       video.currentTime = Math.min(video.duration, pending.request.currentTime);
-      if (pending.request.paused) video.pause();
-      else void requestVideoPlayback(video);
+      // Wait for the follower session before changing play/pause. Its latest
+      // snapshot may already supersede the state captured in the offer.
       pending.finish();
     } catch (cause) {
       pending.finish(cause instanceof Error ? cause : new Error('无法同步播放进度'));
@@ -397,6 +398,7 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
     {selected && <div className="video-player-area" id="room-video-player" hidden={!playerVisible}>
       {url ? <video key={selected.id} ref={player} src={url} controls playsInline preload="metadata" aria-label="视频播放器" title={selected.name}
         onPlay={event => { setPlaybackBlocked(undefined); publishPlayback(event.currentTarget); }}
+        onPlaying={event => publishPlayback(event.currentTarget)}
         onPause={event => publishPlayback(event.currentTarget)}
         onSeeked={event => publishPlayback(event.currentTarget)}
         onEnded={event => publishPlayback(event.currentTarget)}

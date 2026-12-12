@@ -46,15 +46,17 @@ async function pair() {
   const key = await deriveRoomKey(generateRoomSecret());
   const packets: PeerVideoPacket[] = [];
   let transform: ((packet:PeerVideoPacket)=>Promise<PeerVideoPacket>) | undefined;
+  let afterSendFromB: (()=>Promise<void>) | undefined;
   const aContext = {peerId:"b",key,keyEpoch:1};
   const bContext = {peerId:"a",key,keyEpoch:1};
   let a!:VideoTransfer, b!:VideoTransfer;
   a = new VideoTransfer({scope:{roomId:"room",sessionId:"a"},context:()=>aContext,
     send:async(packet,peer,current)=> { if(!current()) return false; packets.push(packet); b.receive(transform ? await transform(packet) : packet,"a"); return true; },onState:()=>{}});
   b = new VideoTransfer({scope:{roomId:"room",sessionId:"b"},context:()=>bContext,
-    send:async(packet,peer,current)=> { if(!current()) return false; packets.push(packet); a.receive(packet,"b"); return true; },onState:()=>{}});
+    send:async(packet,peer,current)=> { if(!current()) return false; packets.push(packet); a.receive(packet,"b"); if(afterSendFromB) await afterSendFromB(); return true; },onState:()=>{}});
   active.push(a,b);
-  return {a,b,key,packets,aContext,bContext,setTransform:(value:typeof transform)=>{transform=value;}};
+  return {a,b,key,packets,aContext,bContext,setTransform:(value:typeof transform)=>{transform=value;},
+    setAfterSendFromB:(value:typeof afterSendFromB)=>{afterSendFromB=value;}};
 }
 beforeEach(() => { vi.clearAllMocks(); storage.items.clear(); storage.reservations.clear(); storage.generation = 0; });
 afterEach(() => { active.splice(0).forEach(controller=>controller.reset()); vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -462,6 +464,23 @@ describe("continuous encrypted playback", () => {
     const count = packets.length;
     await b.publishPlayback(snapshot(42));
     expect(packets.length).toBe(count);
+  });
+
+  it("keeps play state received before the accept send has finished locally", async () => {
+    const {a,b,setAfterSendFromB} = await pair();
+    const initial = {...snapshot(),paused:true};
+    const playing = {...initial,paused:false,currentTime:9};
+    await a.requestSync(initial);
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    setAfterSendFromB(async () => {
+      await waitFor(() => a.state.playback?.role === "host");
+      await a.publishPlayback(playing);
+      // Let the receiver drain its ordered inbound queue before finishing the ACK.
+      await new Promise(resolve => setTimeout(resolve, 30));
+    });
+    await b.acceptSync(async () => {});
+    expect(b.state.playback?.remote).toEqual(playing);
+    expect(a.state.playback).toMatchObject({role:"host"});
   });
 
   it("ignores out-of-order updates and stops on either participant's request", async () => {

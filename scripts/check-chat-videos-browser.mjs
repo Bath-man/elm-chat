@@ -44,7 +44,7 @@ async function newPage(context) {
 }
 async function createRoom(page) {
   await page.goto(origin.origin);
-  await button(page, '创建聊天房间').click();
+  await button(page, '创建房间').click();
   await page.waitForURL('**/c/**');
   await page.locator('.composer textarea:not([disabled])').waitFor();
 }
@@ -52,8 +52,8 @@ async function select(page, name, buffer) {
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page,'上传视频').click()]);
   await chooser.setFiles({name, mimeType:'video/mp4', buffer});
 }
-async function selectBatch(page, names, buffer, label = '上传视频') {
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, label).click()]);
+async function selectBatch(page, names, buffer) {
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, '上传视频').click()]);
   assert.equal(chooser.isMultiple(), true);
   await chooser.setFiles(names.map(name => ({ name, mimeType: 'video/mp4', buffer })));
 }
@@ -190,7 +190,7 @@ try {
   await open(bob);
   await play(bob,'third-private.mp4').waitFor();
   assert.equal(await videoList(bob).getByRole('listitem').count(),3);
-  await videoList(bob).locator('.video-cover video:not([hidden])').first().waitFor();
+  await videoList(bob).locator('.video-cover img').first().waitFor();
   await close(bob);
   const other = await newPage(aliceContext);
   await createRoom(other);
@@ -232,12 +232,28 @@ try {
   });
   await player(bob).evaluate(element => { element.muted = true; });
   await player(alice).evaluate(async element => { element.muted = true; await element.play(); });
+  await alice.waitForFunction(() => {
+    const element = document.querySelector('video[aria-label="视频播放器"]');
+    return element && !element.paused && element.currentTime > 1.5;
+  });
   await bob.waitForFunction(() => {
     const element = document.querySelector('video[aria-label="视频播放器"]');
     return element && !element.paused && element.currentTime > 1.15;
   });
   await player(alice).evaluate(element => element.pause());
   await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused);
+  // Resume again and verify the host stays in control even if the follower pauses locally.
+  await player(alice).evaluate(element => element.play());
+  await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused === false);
+  const resumedFrom = await player(alice).evaluate(element => element.currentTime);
+  await player(bob).evaluate(element => element.pause());
+  await alice.waitForFunction(time => {
+    const element = document.querySelector('video[aria-label="视频播放器"]');
+    return element && !element.paused && element.currentTime > time + 0.6;
+  }, resumedFrom);
+  await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused === false);
+  await player(alice).evaluate(element => element.pause());
+  await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused === true);
   await open(alice);
   await play(alice, 'alice-private-one.mp4').click();
   await waitClosed(alice);
@@ -341,8 +357,7 @@ try {
   execFileSync('ffmpeg', ['-v','error','-f','lavfi','-i','testsrc2=size=960x540:rate=30','-f','lavfi','-i','sine=frequency=440','-t','3','-c:v','libx264','-crf','10','-threads','2','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',largeFixture], {stdio:'inherit'});
   const largeClip = await readFile(largeFixture);
   const compressionNames = ['compress-private.mp4', 'compress-private-two.mp4'];
-  await selectBatch(alice, compressionNames, largeClip, '压缩上传');
-  await alice.getByLabel('视频压缩进度').waitFor();
+  await selectBatch(alice, compressionNames, largeClip);
   await button(bob, '接收全部视频').click();
   await open(bob);
   await play(bob, compressionNames[1]).waitFor();

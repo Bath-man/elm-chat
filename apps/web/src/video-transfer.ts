@@ -85,6 +85,8 @@ type SyncTask = {
   direction: "sending" | "receiving";
   apply?: ApplySync;
   resending?: boolean;
+  // Defined only after local consent and preparation. Null means the host already stopped.
+  pendingPlayback?: { remote: VideoPlaybackSnapshot; sequence: number } | null;
 };
 type Body = {
   kind: string;
@@ -238,18 +240,32 @@ export class VideoTransfer {
   private handlePlayback(body: Body): boolean {
     if (body.kind !== "playback_update" && body.kind !== "playback_stop") return false;
     const session = this.playback;
-    if (!session || !this.playbackCurrent(session) || body.attemptId !== session.id) return true;
+    if (!session || !this.playbackCurrent(session) || body.attemptId !== session.id) {
+      // The host can send an update as soon as it receives our acknowledgement,
+      // before the local send promise has resumed. Do not revert to the offer.
+      const task = this.syncTask;
+      if (!task?.pendingPlayback || task.attemptId !== body.attemptId || !this.syncCurrent(task)) return true;
+      if (body.kind === "playback_stop") task.pendingPlayback = null;
+      else if (this.isNewPlaybackUpdate(body, task.pendingPlayback.sequence)) {
+        task.pendingPlayback = { sequence: body.sequence, remote: body.request };
+      }
+      return true;
+    }
     if (body.kind === "playback_stop") {
       this.clearPlayback();
       this.options.onState(this.state);
       return true;
     }
-    if (session.role !== "follower" || !Number.isSafeInteger(body.sequence) || body.sequence! <= session.sequence ||
-      !validSyncRequest(body.request) || body.request.kind !== "playback") return true;
-    session.sequence = body.sequence!;
+    if (session.role !== "follower" || !this.isNewPlaybackUpdate(body, session.sequence)) return true;
+    session.sequence = body.sequence;
     this.state = { ...this.state, playback: { id: session.id, role: "follower", remote: body.request } };
     this.options.onState(this.state);
     return true;
+  }
+
+  private isNewPlaybackUpdate(body: Body, sequence: number): body is Body & { sequence: number; request: VideoPlaybackSnapshot } {
+    return typeof body.sequence === "number" && Number.isSafeInteger(body.sequence) && body.sequence > sequence &&
+      validSyncRequest(body.request) && body.request.kind === "playback";
   }
 
   private syncCurrent(task: SyncTask) {
@@ -268,11 +284,11 @@ export class VideoTransfer {
     if (this.syncTimer) clearTimeout(this.syncTimer);
     this.syncTimer = undefined;
     this.syncTask = null;
-    if (!error && task.request.kind === "playback") {
+    if (!error && task.request.kind === "playback" && task.pendingPlayback !== null) {
       this.playback = { id: task.attemptId, role: task.direction === "sending" ? "host" : "follower",
-        context: { ...task.context }, sequence: 0 };
+        context: { ...task.context }, sequence: task.pendingPlayback?.sequence ?? 0 };
       this.state = { ...this.state, playback: { id: task.attemptId, role: this.playback.role,
-        remote: this.playback.role === "follower" ? task.request : undefined } };
+        remote: task.pendingPlayback?.remote } };
     }
     this.remember(task.attemptId);
     this.emitSync({ phase: error ? "error" : "complete", request: task.request, error });
@@ -338,6 +354,7 @@ export class VideoTransfer {
         await this.sendSync(task, "sync_need_video");
         return;
       }
+      if (task.request.kind === "playback") task.pendingPlayback = { sequence: 0, remote: task.request };
       await this.sendSync(task, "sync_accepted");
       this.finishSync(task);
     } catch (cause) {
