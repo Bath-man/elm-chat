@@ -431,3 +431,115 @@ describe("encrypted video synchronization", () => {
     expect(controller.state.phase).toBe("offered");
   });
 });
+
+describe("continuous encrypted playback", () => {
+  const snapshot = (time = 5) => ({ kind: "playback" as const, video: { id: crypto.randomUUID(), name: "follow.mp4", sha256: "a".repeat(43) }, currentTime: time, paused: false });
+  async function following() {
+    const peers = await pair();
+    const initial = snapshot();
+    await peers.a.requestSync(initial);
+    await waitFor(() => peers.b.state.sync?.phase === "incoming");
+    await peers.b.acceptSync(async () => {});
+    await waitFor(() => peers.a.state.playback?.role === "host");
+    expect(peers.b.state.playback?.role).toBe("follower");
+    expect(peers.b.state.playback?.remote).toEqual(initial);
+    return { ...peers, initial };
+  }
+
+  it("establishes a consented host/follower session and follows encrypted video, seek and pause changes", async () => {
+    const {a,b,packets,initial} = await following();
+    const update = { ...initial, currentTime: 18.5, paused: true };
+    await a.publishPlayback(update);
+    await waitFor(() => b.state.playback?.remote?.currentTime === 18.5);
+    expect(b.state.playback?.remote?.paused).toBe(true);
+    const next = snapshot(2);
+    await a.publishPlayback(next);
+    await waitFor(() => b.state.playback?.remote?.video.id === next.video.id);
+    expect(JSON.stringify(packets)).not.toContain("follow.mp4");
+    // Followers cannot publish changes back into the host stream.
+    const count = packets.length;
+    await b.publishPlayback(snapshot(42));
+    expect(packets.length).toBe(count);
+  });
+
+  it("ignores out-of-order updates and stops on either participant's request", async () => {
+    const {a,b,key,initial} = await following();
+    const id = a.state.playback!.id;
+    async function update(sequence: number, currentTime: number) {
+      const encrypted = await encryptText(key, JSON.stringify({kind:"playback_update",attemptId:id,sequence,request:{...initial,currentTime}}));
+      b.receive({type:"video_packet",keyEpoch:1,...encrypted}, "a");
+    }
+    await update(4, 20);
+    await waitFor(() => b.state.playback?.remote?.currentTime === 20);
+    await update(3, 10);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(b.state.playback?.remote?.currentTime).toBe(20);
+    await b.stopPlayback();
+    await waitFor(() => !a.state.playback && !b.state.playback);
+    await update(5, 30);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(b.state.playback).toBeUndefined();
+  });
+
+  it("allows list synchronization and uploads while following remains active", async () => {
+    const {a,b,initial} = await following();
+    const id = a.state.playback!.id;
+    await a.requestSync({kind:"list",videos:[]});
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    await a.publishPlayback({...initial,currentTime:12});
+    await waitFor(() => b.state.playback?.remote?.currentTime === 12);
+    await b.acceptSync(async () => {});
+    await waitFor(() => a.state.sync?.phase === "complete");
+    expect(a.state.playback?.id).toBe(id);
+    await a.share(movie(100));
+    await waitFor(() => b.state.phase === "incoming");
+    b.cancel();
+    await waitFor(() => a.state.phase === "error");
+    await a.publishPlayback({...initial,currentTime:14});
+    await waitFor(() => b.state.playback?.remote?.currentTime === 14);
+    await a.share(movie(100));
+    await waitFor(() => b.state.phase === "incoming");
+    await b.accept();
+    await waitFor(() => a.state.phase === "complete" && b.state.phase === "complete");
+    expect(a.state.playback?.id).toBe(id);
+    expect(b.state.playback?.id).toBe(id);
+  });
+
+  it("clears on reset and ignores updates from the prior session or key epoch", async () => {
+    const {a,b,packets,initial,bContext} = await following();
+    await a.publishPlayback({...initial,currentTime:12});
+    await waitFor(() => b.state.playback?.remote?.currentTime === 12);
+    const update = packets[packets.length - 1];
+    b.reset();
+    b.receive(update,"a");
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(b.state.playback).toBeUndefined();
+    a.reset();
+    await a.requestSync(initial);
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    await b.acceptSync(async () => {});
+    await waitFor(() => a.state.playback?.role === "host");
+    bContext.keyEpoch++;
+    await a.publishPlayback({...initial,currentTime:99});
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(b.state.playback?.remote?.currentTime).toBe(initial.currentTime);
+  });
+
+  it("starts following after the existing missing-video consent and resend flow", async () => {
+    const {a,b} = await pair();
+    await a.share(movie(100));
+    await waitFor(() => b.state.phase === "incoming");
+    b.cancel();
+    await waitFor(() => a.state.phase === "error");
+    const video = [...storage.items.values()][0].video;
+    await a.requestSync({kind:"playback",video:{id:video.id,name:video.name,sha256:video.sha256},currentTime:3,paused:true});
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    const apply = vi.fn().mockResolvedValueOnce("missing").mockResolvedValueOnce(undefined);
+    await b.acceptSync(apply);
+    await waitFor(() => b.state.phase === "incoming");
+    expect(b.state.playback).toBeUndefined();
+    await b.accept();
+    await waitFor(() => a.state.playback?.role === "host" && b.state.playback?.role === "follower");
+    expect(apply).toHaveBeenCalledTimes(2);
+  });
+});

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { MAX_SAVED_VIDEOS, listVideos, readVideo, removeSyncedVideos, removeVideo, subscribeToVideoStorage, type SavedVideo, type VideoScope } from './video-storage';
-import type { VideoSyncRequest, VideoTransfer, VideoTransferState } from './video-transfer';
+import type { VideoPlaybackSnapshot, VideoSyncRequest, VideoTransfer, VideoTransferState } from './video-transfer';
 import { canCompressVideo } from './video-compression';
 import './video.css';
 
@@ -10,13 +10,19 @@ export async function requestVideoPlayback(video: Pick<HTMLVideoElement, 'play'>
   catch { /* The native playback controls remain available. */ }
 }
 
-type PlaybackSync = Extract<VideoSyncRequest, { kind: 'playback' }>;
 type PendingSync = {
   id: string;
-  request: PlaybackSync;
+  request: VideoPlaybackSnapshot;
   current: () => boolean;
   finish: (error?: Error) => void;
 };
+
+function VideoRequestDetails({ label, names }: { label: string; names: string[] }) {
+  return <details className="video-request-details">
+    <summary aria-label={`查看${label}`}>详情</summary>
+    <ul className="video-request-list" aria-label={label}>{names.map((name, index) => <li key={index}>{name}</li>)}</ul>
+  </details>;
+}
 
 function VideoCover({ scope, id }: { scope: VideoScope; id: string }) {
   const [url, setUrl] = useState<string>();
@@ -52,6 +58,8 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   const [expanded, setExpanded] = useState(false);
   const [listOpen, setListOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
+  const [syncToast, setSyncToast] = useState(false);
+  const [playbackBlocked, setPlaybackBlocked] = useState<HTMLVideoElement>();
   const [removing, setRemoving] = useState<string>();
   const [removalPreview, setRemovalPreview] = useState<{ request: VideoSyncRequest; videos: SavedVideo[] }>();
   const input = useRef<HTMLInputElement>(null);
@@ -65,10 +73,15 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   const positions = useRef(new Map<string, number>());
   const transferBusy = ['compressing', 'preparing', 'offered', 'incoming', 'transferring'].includes(state.phase);
   const sync = state.sync;
+  const playbackId = state.playback?.id;
+  const playbackRole = state.playback?.role;
+  const remote = state.playback?.remote;
+  const remoteVideo = remote && videos.find(video => video.id === remote.video.id && video.sha256 === remote.video.sha256);
   const incomingSync = sync?.phase === 'incoming' ? sync.request : undefined;
   const syncRemovals = removalPreview?.request === incomingSync ? removalPreview?.videos : undefined;
   const syncBusy = sync?.phase === 'offered' || sync?.phase === 'incoming' || sync?.phase === 'applying' || sync?.phase === 'waiting-video';
   const incoming = state.phase === 'incoming';
+  const batch = state.batch;
   const selected = videos.find(video => video.id === selectedId);
   const playerVisible = enabled && expanded && Boolean(selected);
   const uploadDisabled = !canShare || transferBusy || syncBusy || videos.length >= MAX_SAVED_VIDEOS;
@@ -94,6 +107,17 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   }, [scope.roomId, scope.sessionId, enabled]);
 
   useEffect(() => { onPlayerVisibilityChange?.(playerVisible); }, [playerVisible, onPlayerVisibilityChange]);
+
+  const completedSync = sync?.phase === 'complete' ? sync : undefined;
+  useEffect(() => {
+    if (!completedSync) return;
+    setSyncToast(true);
+    const timer = window.setTimeout(() => setSyncToast(false), 2400);
+    return () => {
+      window.clearTimeout(timer);
+      setSyncToast(false);
+    };
+  }, [completedSync]);
 
   useEffect(() => {
     if (!syncOpen) return;
@@ -151,6 +175,57 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   }, [scope.roomId, scope.sessionId, selectedId, enabled]);
 
   const url = source && source.id === selectedId ? source.url : undefined;
+
+  function playbackSnapshot(video: HTMLVideoElement, item: SavedVideo): VideoPlaybackSnapshot | undefined {
+    if (video.readyState < 1 || !Number.isFinite(video.currentTime)) return;
+    const { id, name, sha256 } = item;
+    return { kind: 'playback', video: { id, name, sha256 }, currentTime: video.currentTime, paused: video.paused || video.ended };
+  }
+
+  function publishPlayback(video: HTMLVideoElement) {
+    if (playbackRole !== 'host' || !selected || player.current !== video) return;
+    const snapshot = playbackSnapshot(video, selected);
+    if (snapshot) void transfer.publishPlayback(snapshot).catch(cause => {
+      setError(cause instanceof Error ? cause.message : '无法发送播放状态');
+    });
+  }
+
+  useEffect(() => {
+    if (playbackRole !== 'host' || !selectedId) return;
+    const publish = () => { if (player.current) publishPlayback(player.current); };
+    publish();
+    const timer = window.setInterval(publish, 1000);
+    return () => window.clearInterval(timer);
+  }, [playbackId, playbackRole, selectedId, url, videos, transfer]);
+
+  // Selecting a new local copy may take longer than receiving the next state.
+  // Once its metadata is ready, apply only the current state from the host.
+  useEffect(() => {
+    if (!remote || playbackRole !== 'follower') return;
+    if (!remoteVideo || selectedId !== remoteVideo.id) {
+      player.current?.pause();
+      pendingPlay.current = undefined;
+      setSelectedId(remoteVideo?.id);
+      if (remoteVideo) setExpanded(true);
+      return;
+    }
+    if (player.current && player.current.readyState >= 1) applyRemotePlayback(player.current, remote);
+  }, [playbackRole, remote, remoteVideo, selectedId, url]);
+
+  useEffect(() => { setPlaybackBlocked(undefined); }, [playbackId, url]);
+
+  function applyRemotePlayback(video: HTMLVideoElement, snapshot: VideoPlaybackSnapshot) {
+    if (!Number.isFinite(video.duration)) return;
+    const position = Math.min(video.duration, snapshot.currentTime);
+    if (Math.abs(video.currentTime - position) > (snapshot.paused ? 0.08 : 0.45)) video.currentTime = position;
+    if (snapshot.paused) video.pause();
+    else if (video.paused && playbackBlocked !== video) {
+      void video.play().catch(cause => {
+        if (cause instanceof DOMException && cause.name === 'NotAllowedError' && player.current === video) setPlaybackBlocked(video);
+      });
+    }
+  }
+
   function playSelected(video: HTMLVideoElement) {
     pendingPlay.current = undefined;
     void requestVideoPlayback(video);
@@ -173,10 +248,7 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
       if (!Number.isFinite(video.duration) || video.duration <= 0) throw new Error('无法读取视频的播放进度');
       video.currentTime = Math.min(video.duration, pending.request.currentTime);
       if (pending.request.paused) video.pause();
-      else {
-        try { await video.play(); }
-        catch { setError('进度已同步，请点击播放器继续播放'); }
-      }
+      else void requestVideoPlayback(video);
       pending.finish();
     } catch (cause) {
       pending.finish(cause instanceof Error ? cause : new Error('无法同步播放进度'));
@@ -221,69 +293,75 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   if (!enabled) return null;
   return <section className="room-videos" aria-label="房间视频">
     <div className="video-toolbar">
+      <div className="video-toolbar-controls">
+        <button type="button" aria-label="本房间视频" aria-haspopup="dialog" aria-controls="room-video-list" onClick={openList}>本房间视频 <span aria-hidden="true">{videos.length}/{MAX_SAVED_VIDEOS}</span></button>
+        <button type="button" disabled={uploadDisabled}
+          title={videos.length >= MAX_SAVED_VIDEOS ? '视频已满，请先移除一个本机视频' : !canShare ? '对方在线后可上传' : undefined}
+          onClick={() => { compressUpload.current = false; input.current?.click(); }}>上传视频</button>
+        {canCompressVideo() && <button type="button" disabled={uploadDisabled}
+          title="在本机降低画质，压缩时间约为视频时长。原文件最大 100 MiB，压缩后最大 25 MiB。"
+          onClick={() => { compressUpload.current = true; input.current?.click(); }}>压缩上传</button>}
+        <input type="file" accept="video/mp4,.mp4" multiple aria-label="选择视频" hidden ref={input} disabled={uploadDisabled} onChange={event => {
+          const picker = event.currentTarget;
+          const files = Array.from(picker.files ?? []);
+          const compress = compressUpload.current;
+          compressUpload.current = false;
+          picker.value = '';
+          if (files.length > 1) void run(() => transfer.shareBatch(files, { compress }));
+          else if (files.length === 1) void run(() => transfer.share(files[0], { compress }));
+        }} />
+        <div className="video-sync-control" ref={syncMenu}>
+          <button type="button" ref={syncButton} aria-expanded={syncOpen} aria-controls="video-sync-options"
+            className={playbackId ? 'video-sync-active' : undefined}
+            disabled={!playbackId && (!canShare || transferBusy || syncBusy)} onClick={() => setSyncOpen(open => !open)}>{playbackId ? '同步中' : '同步'}</button>
+          {syncOpen && (playbackId || (canShare && !transferBusy && !syncBusy)) && <div className="video-sync-options" id="video-sync-options" role="group" aria-label="视频同步选项">
+            {playbackId ? <button type="button" onClick={() => {
+              setSyncOpen(false);
+              void run(() => transfer.stopPlayback());
+            }}>停止同步</button> : <button type="button" disabled={!selected || !url} onClick={() => {
+              const video = player.current;
+              const snapshot = selected && video && playbackSnapshot(video, selected);
+              if (!snapshot) { setError('请先选择并加载视频'); return; }
+              setSyncOpen(false);
+              void run(() => transfer.requestSync(snapshot));
+            }}>进度同步</button>}
+            <button type="button" disabled={!canShare || transferBusy || syncBusy} onClick={() => {
+              setSyncOpen(false);
+              void run(async () => {
+                const items = await listVideos(scope);
+                await transfer.requestSync({ kind: 'list', videos: items.map(({ id, sha256 }) => ({ id, sha256 })) });
+              });
+            }}>视频列表同步</button>
+          </div>}
+        </div>
+        <button type="button" className="video-expand" aria-expanded={playerVisible} aria-controls={selected ? 'room-video-player' : 'room-video-list'} onClick={() => {
+          if (!selected) { openList(); return; }
+          if (playerVisible && playbackRole !== 'follower') {
+            player.current?.pause();
+            pendingPlay.current = undefined;
+          }
+          setExpanded(!playerVisible);
+        }}>{playerVisible ? '收起' : '展开'}</button>
+      </div>
       {incoming && <div className="video-incoming" role="group" aria-label="视频接收请求">
-        <p role="status" className="video-incoming-name">{state.name}</p>
-        <button type="button" className="video-accept" disabled={!canShare} onClick={() => void run(() => transfer.accept())}>接收视频</button>
+        <p role="status" className="video-incoming-name" title={batch ? undefined : state.name}>{batch ? `收到 ${batch.total} 个视频` : state.name}</p>
+        {batch && <VideoRequestDetails label="批量接收的视频" names={batch.names} />}
+        <button type="button" className="video-accept" disabled={!canShare} onClick={() => void run(() => transfer.accept())}>{batch ? '接收全部视频' : '接收视频'}</button>
         <button type="button" onClick={() => transfer.cancel()}>拒绝视频</button>
       </div>}
       {incomingSync && <div className="video-incoming" role="group" aria-label="视频同步请求">
         <p role="status" className="video-incoming-name" title={incomingSync.kind === 'playback' ? incomingSync.video.name : undefined}>
-          {incomingSync.kind === 'playback' ? `进度同步 · ${incomingSync.video.name} · ${Math.floor(incomingSync.currentTime / 60)}:${String(Math.floor(incomingSync.currentTime % 60)).padStart(2, '0')}`
-            : syncRemovals ? `列表同步 · 移除 ${syncRemovals.length} 个本机视频` : '列表同步 · 正在核对视频'}
+          {incomingSync.kind === 'playback' ? `进度同步 · ${Math.floor(incomingSync.currentTime / 60)}:${String(Math.floor(incomingSync.currentTime % 60)).padStart(2, '0')} · ${incomingSync.video.name}`
+            : syncRemovals ? `移除 ${syncRemovals.length} 个本机视频` : '正在核对视频…'}
         </p>
+        {syncRemovals && syncRemovals.length > 0 && <VideoRequestDetails label="将移除的本机视频" names={syncRemovals.map(video => video.name)} />}
         <button type="button" className="video-accept" disabled={!canShare || (incomingSync.kind === 'list' && !syncRemovals)} onClick={() => void run(() => transfer.acceptSync(acceptSync))}>{incomingSync.kind === 'list' ? '确认移除' : '接受同步'}</button>
         <button type="button" onClick={() => void run(() => transfer.rejectSync())}>拒绝同步</button>
-        {syncRemovals && syncRemovals.length > 0 && <ul className="video-sync-removals" aria-label="将移除的本机视频">
-          {syncRemovals.map(video => <li key={video.id}>{video.name}</li>)}
-        </ul>}
       </div>}
-      <button type="button" aria-label="本房间视频" aria-haspopup="dialog" aria-controls="room-video-list" onClick={openList}>本房间视频 <span aria-hidden="true">{videos.length}/{MAX_SAVED_VIDEOS}</span></button>
-      <button type="button" disabled={uploadDisabled}
-        title={videos.length >= MAX_SAVED_VIDEOS ? '视频已满，请先移除一个本机视频' : !canShare ? '对方在线后可上传' : undefined}
-        onClick={() => { compressUpload.current = false; input.current?.click(); }}>上传视频</button>
-      {canCompressVideo() && <button type="button" disabled={uploadDisabled}
-        title="在本机降低画质，压缩时间约为视频时长。原文件最大 100 MiB，压缩后最大 25 MiB。"
-        onClick={() => { compressUpload.current = true; input.current?.click(); }}>压缩上传</button>}
-      <input type="file" accept="video/mp4,.mp4" aria-label="选择视频" hidden ref={input} disabled={uploadDisabled} onChange={event => {
-        const picker = event.currentTarget;
-        const file = picker.files?.[0];
-        const compress = compressUpload.current;
-        compressUpload.current = false;
-        if (file) void run(() => transfer.share(file, { compress })).finally(() => {
-          if (picker.files?.[0] === file) picker.value = '';
-        });
-      }} />
-      <div className="video-sync-control" ref={syncMenu}>
-        <button type="button" ref={syncButton} aria-expanded={syncOpen} aria-controls="video-sync-options"
-          disabled={!canShare || transferBusy || syncBusy} onClick={() => setSyncOpen(open => !open)}>同步</button>
-        {syncOpen && canShare && !transferBusy && !syncBusy && <div className="video-sync-options" id="video-sync-options" role="group" aria-label="视频同步选项">
-          <button type="button" disabled={!selected || !url} onClick={() => {
-            const video = player.current;
-            if (!selected || !video || video.readyState < 1) { setError('请先选择并加载视频'); return; }
-            setSyncOpen(false);
-            const { id, name, sha256 } = selected;
-            void run(() => transfer.requestSync({ kind: 'playback', video: { id, name, sha256 }, currentTime: video.currentTime, paused: video.paused }));
-          }}>进度同步</button>
-          <button type="button" onClick={() => {
-            setSyncOpen(false);
-            void run(async () => {
-              const items = await listVideos(scope);
-              await transfer.requestSync({ kind: 'list', videos: items.map(({ id, sha256 }) => ({ id, sha256 })) });
-            });
-          }}>视频列表同步</button>
-        </div>}
-      </div>
-      <button type="button" className="video-expand" aria-expanded={playerVisible} aria-controls={selected ? 'room-video-player' : 'room-video-list'} onClick={() => {
-        if (!selected) { openList(); return; }
-        if (playerVisible) {
-          player.current?.pause();
-          pendingPlay.current = undefined;
-        }
-        setExpanded(!playerVisible);
-      }}>{playerVisible ? '收起' : '展开'}</button>
     </div>
     {transferBusy && !incoming && <div className="video-transfer-status">
       <div role="status">
+        {batch && <span className="video-batch-count">{state.phase === 'offered' ? `${batch.total} 个视频` : `${batch.index}/${batch.total}`} · </span>}
         {state.phase === 'compressing' ? <>正在压缩 <progress aria-label="视频压缩进度" max={1} value={state.progress} /></>
           : state.phase === 'preparing' ? '正在读取视频…' : state.phase === 'offered' ? '等待对方接收' : <>
           {state.direction === 'receiving' ? '正在接收' : '正在发送'} <progress aria-label="视频传输进度" max={1} value={state.progress} /> {Math.round(state.progress * 100)}%
@@ -294,18 +372,28 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
         if (input.current) input.current.value = '';
       }}>取消传输</button>
     </div>}
-    {sync && sync.phase !== 'incoming' && !transferBusy && <div className="video-transfer-status">
-      <p role={sync.phase === 'error' ? 'alert' : 'status'}>{sync.phase === 'offered' ? '等待对方确认同步' : sync.phase === 'waiting-video' ? '本机缺少该视频，等待对方发送…' : sync.phase === 'applying' ? '正在应用同步…' : sync.phase === 'complete' ? '同步完成' : sync.error}</p>
+    {sync && sync.phase !== 'incoming' && sync.phase !== 'complete' && !transferBusy && <div className="video-transfer-status">
+      <p role={sync.phase === 'error' ? 'alert' : 'status'}>{sync.phase === 'offered' ? '等待对方确认同步' : sync.phase === 'waiting-video' ? '本机缺少该视频，等待对方发送…' : sync.phase === 'applying' ? '正在应用同步…' : sync.error}</p>
       {(sync.phase === 'offered' || sync.phase === 'waiting-video') && <button type="button" onClick={() => void run(() => transfer.rejectSync())}>取消同步</button>}
     </div>}
+    <div className="video-toast" role="status" aria-atomic="true">{syncToast && <span>同步完成</span>}</div>
+    {remote && !remoteVideo && <p className="video-transfer-status" role="status">本机缺少「{remote.video.name}」，接收该视频后继续同步。</p>}
+    {remote && !remote.paused && playbackBlocked && <p className="video-transfer-status" role="status">请点击播放器继续同步播放。</p>}
     {selected && <div className="video-player-area" id="room-video-player" hidden={!playerVisible}>
-      {url ? <video key={selected.id} ref={player} src={url} controls playsInline preload="metadata" aria-label="视频播放器" title={selected.name} onTimeUpdate={event => positions.current.set(selected.id, event.currentTarget.currentTime)} onResize={event => sizePlayer(event.currentTarget)} onLoadedMetadata={event => {
+      {url ? <video key={selected.id} ref={player} src={url} controls playsInline preload="metadata" aria-label="视频播放器" title={selected.name}
+        onPlay={event => { setPlaybackBlocked(undefined); publishPlayback(event.currentTarget); }}
+        onPause={event => publishPlayback(event.currentTarget)}
+        onSeeked={event => publishPlayback(event.currentTarget)}
+        onEnded={event => publishPlayback(event.currentTarget)}
+        onTimeUpdate={event => positions.current.set(selected.id, event.currentTarget.currentTime)} onResize={event => sizePlayer(event.currentTarget)} onLoadedMetadata={event => {
         sizePlayer(event.currentTarget);
         const pending = pendingSync.current;
         if (pending?.id === selected.id) { void applyPlayback(event.currentTarget, pending); return; }
+        if (remoteVideo?.id === selected.id && remote) { applyRemotePlayback(event.currentTarget, remote); return; }
         const position = positions.current.get(selected.id);
         if (position && Number.isFinite(event.currentTarget.duration) && position < event.currentTarget.duration) event.currentTarget.currentTime = position;
         if (pendingPlay.current === selected.id) playSelected(event.currentTarget);
+        publishPlayback(event.currentTarget);
       }} onError={() => {
         const message = '无法播放本机副本。请尝试重新上传原文件，建议使用 H.264 编码的 MP4。';
         if (pendingSync.current?.id === selected.id) pendingSync.current.finish(new Error(message));
@@ -326,7 +414,9 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
           {listOpen && <VideoCover scope={scope} id={video.id} />}
           <span className="video-item-name">{video.name}</span>
           <div className="video-actions">
-            <button type="button" aria-label={`播放：${video.name}`} aria-pressed={video.id === selectedId} onClick={() => {
+            <button type="button" aria-label={`播放：${video.name}`} aria-pressed={video.id === selectedId}
+              disabled={playbackRole === 'follower' && video.id !== remote?.video.id}
+              title={playbackRole === 'follower' ? '正在跟随对方选中的视频' : undefined} onClick={() => {
               dialog.current?.close();
               setError('');
               setExpanded(true);

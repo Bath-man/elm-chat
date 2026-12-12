@@ -21,6 +21,15 @@ const play = (page, name) => button(page, `播放：${name}`);
 const open = page => button(page, '本房间视频').click();
 const close = page => button(page, '关闭视频列表').click();
 const waitClosed = page => dialog(page).waitFor({state:'hidden'});
+async function assertCompactToolbar(page, heightLimit) {
+  const size = await page.locator('.video-toolbar').evaluate(toolbar => {
+    const controls = toolbar.querySelector('.video-toolbar-controls');
+    return { height: toolbar.offsetHeight, fits: controls.scrollWidth <= controls.clientWidth };
+  });
+  assert.ok(size.height <= heightLimit, `Toolbar height ${size.height}px exceeds ${heightLimit}px`);
+  assert.ok(size.fits, 'Toolbar buttons fit within the room width');
+  return size.height;
+}
 async function newPage(context) {
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
@@ -42,6 +51,11 @@ async function createRoom(page) {
 async function select(page, name, buffer) {
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page,'上传视频').click()]);
   await chooser.setFiles({name, mimeType:'video/mp4', buffer});
+}
+async function selectBatch(page, names, buffer, label = '上传视频') {
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), button(page, label).click()]);
+  assert.equal(chooser.isMultiple(), true);
+  await chooser.setFiles(names.map(name => ({ name, mimeType: 'video/mp4', buffer })));
 }
 async function share(from, to, name, buffer) {
   await select(from, name, buffer);
@@ -78,7 +92,7 @@ try {
   assert.ok(clip.length > 64 * 1024, 'Use a playable multi-chunk MP4');
   browser = await chromium.launch({headless:true, ...(process.env.CHROME_PATH ? {executablePath:process.env.CHROME_PATH} : {})});
   const aliceContext = await browser.newContext({viewport:{width:1100,height:900}});
-  const bobContext = await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+  const bobContext = await browser.newContext({viewport:{width:320,height:700},isMobile:true,hasTouch:true});
   const alice = await newPage(aliceContext), bob = await newPage(bobContext);
 
   phase = 'create room and verify top video controls and accessible modal';
@@ -88,6 +102,8 @@ try {
   for (const page of [alice,bob]) {
     await page.getByText('对方在线 · 端到端加密',{exact:true}).waitFor();
     await button(page,'上传视频').waitFor();
+    await assertCompactToolbar(page, 32);
+    assert.ok((await page.locator('.room-header').boundingBox()).height <= 42);
     assert.equal(await button(page,'收起视频').count(),0);
     assert.equal(await dialog(page).isVisible(),false);
     await open(page);
@@ -182,7 +198,7 @@ try {
   assert.equal(await play(other,'alice-private-one.mp4').count(),0);
   await other.close();
 
-  phase = 'consent-based playback sync, including a missing copy';
+  phase = 'consent-based continuous playback sync, including a missing copy';
   await player(alice).evaluate(element => { element.pause(); element.currentTime = 2.5; });
   await button(alice, '同步').click();
   await button(alice, '进度同步').click();
@@ -198,11 +214,68 @@ try {
   await button(alice, '进度同步').click();
   await button(bob, '接受同步').click();
   await button(bob, '接收视频').click();
-  await alice.getByText('同步完成', { exact: true }).waitFor();
+  const toast = page => page.locator('.video-toast').getByText('同步完成', { exact: true });
+  await toast(alice).waitFor();
+  for (const page of [alice, bob]) {
+    const active = button(page, '同步中');
+    await active.waitFor();
+    assert.equal(await active.evaluate(element => getComputedStyle(element).backgroundColor), 'rgb(213, 241, 219)');
+  }
   await bob.waitForFunction(() => {
     const element = document.querySelector('video[aria-label="视频播放器"]');
     return element?.title === 'third-private.mp4' && element.paused && Math.abs(element.currentTime - 2.5) < 0.2;
   });
+  await player(alice).evaluate(element => { element.currentTime = 1; });
+  await bob.waitForFunction(() => {
+    const element = document.querySelector('video[aria-label="视频播放器"]');
+    return element?.paused && Math.abs(element.currentTime - 1) < 0.15;
+  });
+  await player(bob).evaluate(element => { element.muted = true; });
+  await player(alice).evaluate(async element => { element.muted = true; await element.play(); });
+  await bob.waitForFunction(() => {
+    const element = document.querySelector('video[aria-label="视频播放器"]');
+    return element && !element.paused && element.currentTime > 1.15;
+  });
+  await player(alice).evaluate(element => element.pause());
+  await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused);
+  await open(alice);
+  await play(alice, 'alice-private-one.mp4').click();
+  await waitClosed(alice);
+  await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.title === 'alice-private-one.mp4');
+  await toast(alice).waitFor({state: 'hidden'});
+  await toast(bob).waitFor({state: 'hidden'});
+
+  phase = 'batch receive once while playback sync stays active';
+  const batchNames = ['batch-private-one.mp4', 'batch-private-two.mp4'];
+  const rejectedNames = ['rejected-private-one.mp4', 'rejected-private-two.mp4'];
+  await selectBatch(alice, rejectedNames, clip);
+  const batchList = bob.getByRole('list', {name: '批量接收的视频'});
+  const batchDetails = bob.getByLabel('查看批量接收的视频');
+  await batchDetails.waitFor();
+  const batchToolbarHeight = await assertCompactToolbar(bob, 60);
+  assert.equal(await batchList.isVisible(), false);
+  await batchDetails.click();
+  await batchList.waitFor();
+  assert.equal(await assertCompactToolbar(bob, 60), batchToolbarHeight);
+  assert.deepEqual(await batchList.getByRole('listitem').allTextContents(), rejectedNames);
+  await button(bob, '拒绝视频').click();
+  await button(alice, '上传视频').and(alice.locator(':enabled')).waitFor();
+  await selectBatch(alice, batchNames, clip);
+  await button(bob, '接收全部视频').click();
+  for (const page of [bob, alice]) {
+    await open(page);
+    for (const name of batchNames) await play(page, name).waitFor();
+    await close(page);
+    await button(page, '同步中').waitFor();
+  }
+  await button(bob, '同步中').click();
+  await button(bob, '停止同步').click();
+  await button(alice, '同步').waitFor();
+  await button(bob, '同步').waitFor();
+  await startPlaying(bob, batchNames[0]);
+  await player(bob).evaluate(element => { element.pause(); element.currentTime = 3; });
+  await player(alice).evaluate(element => { element.pause(); element.currentTime = 1; });
+  assert.equal(await player(bob).getAttribute('title'), batchNames[0]);
 
   phase = 'list sync only removes the copies shown in the confirmation';
   await open(alice);
@@ -213,10 +286,12 @@ try {
   await button(alice, '同步').click();
   await button(alice, '视频列表同步').click();
   const removals = bob.getByRole('list', { name: '将移除的本机视频' });
+  await bob.getByLabel('查看将移除的本机视频').click();
   await removals.waitFor();
   assert.deepEqual(await removals.getByRole('listitem').allTextContents(), ['bob-private-two.mp4']);
   await button(bob, '确认移除').click();
-  await bob.getByText('同步完成', { exact: true }).waitFor();
+  await toast(bob).waitFor();
+  await toast(bob).waitFor({state: 'hidden'});
   await open(bob);
   assert.equal(await play(bob, 'bob-private-two.mp4').count(), 0);
   assert.equal(await play(bob, 'third-private.mp4').count(), 1);
@@ -260,15 +335,17 @@ try {
   await close(bob);
   await alice.getByText('chat while sharing a new video',{exact:true}).waitFor();
 
-  phase = 'compress a large MP4 in the browser before sending';
+  phase = 'compress a batch in the browser before sending';
   await alice.bringToFront();
   const largeFixture = join(tmp, 'compress-private.mp4');
   execFileSync('ffmpeg', ['-v','error','-f','lavfi','-i','testsrc2=size=960x540:rate=30','-f','lavfi','-i','sine=frequency=440','-t','3','-c:v','libx264','-crf','10','-threads','2','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',largeFixture], {stdio:'inherit'});
   const largeClip = await readFile(largeFixture);
-  const [chooser] = await Promise.all([alice.waitForEvent('filechooser'), button(alice, '压缩上传').click()]);
-  await chooser.setFiles(largeFixture);
+  const compressionNames = ['compress-private.mp4', 'compress-private-two.mp4'];
+  await selectBatch(alice, compressionNames, largeClip, '压缩上传');
   await alice.getByLabel('视频压缩进度').waitFor();
-  await button(bob, '接收视频').click();
+  await button(bob, '接收全部视频').click();
+  await open(bob);
+  await play(bob, compressionNames[1]).waitFor();
   await startPlaying(bob, 'compress-private.mp4');
   const receivedBytes = await bob.evaluate(() => new Promise((resolve, reject) => {
     const opening = indexedDB.open('elm-chat-videos');

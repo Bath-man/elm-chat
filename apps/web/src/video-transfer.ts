@@ -15,6 +15,8 @@ const MAX_QUEUED_PACKETS = 8;
 export type VideoSyncRequest =
   | { kind: "playback"; video: { id: string; name: string; sha256: string }; currentTime: number; paused: boolean }
   | { kind: "list"; videos: { id: string; sha256: string }[] };
+export type VideoPlaybackSnapshot = Extract<VideoSyncRequest, { kind: "playback" }>;
+export type VideoPlaybackState = { id: string; role: "host" | "follower"; remote?: VideoPlaybackSnapshot };
 export type VideoSyncState = {
   phase: "offered" | "incoming" | "applying" | "waiting-video" | "complete" | "error";
   request: VideoSyncRequest;
@@ -27,6 +29,8 @@ export type VideoTransferState = {
   progress: number;
   error?: string;
   sync?: VideoSyncState;
+  playback?: VideoPlaybackState;
+  batch?: { total: number; index: number; names: string[] };
 };
 type Video = Omit<SavedVideo, "savedAt">;
 type Context = { peerId: string; key: CryptoKey; keyEpoch: number };
@@ -49,6 +53,27 @@ type Task = {
   storageGeneration: number;
   reservationOwner: string;
   sync?: SyncTask;
+  batch?: BatchTask;
+};
+type BatchTask = {
+  attemptId: string;
+  context: Context;
+  generation: number;
+  storageGeneration?: number;
+  direction: "sending" | "receiving";
+  names: string[];
+  videos: Video[];
+  index: number;
+  accepted: boolean;
+  abort: AbortController;
+};
+type PlaybackSession = {
+  id: string;
+  role: "host" | "follower";
+  context: Context;
+  sequence: number;
+  sending?: boolean;
+  latest?: VideoPlaybackSnapshot;
 };
 type ApplySync = (request: VideoSyncRequest, current: () => boolean) => Promise<void | "missing">;
 type SyncTask = {
@@ -71,6 +96,9 @@ type Body = {
   reason?: string;
   request?: VideoSyncRequest;
   syncAttemptId?: string;
+  batchAttemptId?: string;
+  videos?: Video[];
+  sequence?: number;
 };
 
 function message(cause: unknown): string {
@@ -122,6 +150,7 @@ export class VideoTransfer {
   state: VideoTransferState = { phase: "idle", progress: 0 };
   private task: Task | null = null;
   private syncTask: SyncTask | null = null;
+  private playback: PlaybackSession | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | undefined;
   private generation = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -130,12 +159,91 @@ export class VideoTransfer {
   private seen = new Map<string, number>();
   private preparing: { id: string; attemptId: string; storageGeneration?: number; abort?: AbortController } | null = null;
   private observedStorageGeneration = -1;
+  private batch: BatchTask | null = null;
+  private batchTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private options: Options) {}
 
   private emit(state: VideoTransferState) {
-    this.state = { ...state, sync: state.sync ?? this.state.sync };
+    this.state = { ...state, sync: state.sync ?? this.state.sync, playback: this.state.playback, batch: this.batch ? {
+      total: this.batch.names.length, index: this.batch.index + 1, names: this.batch.names
+    } : undefined };
     this.options.onState(this.state);
+  }
+
+  private playbackCurrent(session: PlaybackSession) {
+    const live = this.options.context();
+    return this.playback === session && live?.key === session.context.key &&
+      live.peerId === session.context.peerId && live.keyEpoch === session.context.keyEpoch;
+  }
+
+  private clearPlayback() {
+    this.playback = null;
+    this.state = { ...this.state, playback: undefined };
+  }
+
+  /** Host changes are independent of video transfer and list-sync operations. */
+  async publishPlayback(snapshot: VideoPlaybackSnapshot): Promise<void> {
+    const session = this.playback;
+    if (!session || session.role !== "host") return;
+    if (!this.playbackCurrent(session)) { this.clearPlayback(); this.options.onState(this.state); return; }
+    if (!validSyncRequest(snapshot) || snapshot.kind !== "playback") throw new Error("播放同步数据无效");
+    session.latest = snapshot;
+    if (session.sending) return;
+    session.sending = true;
+    try {
+      // Keep only the latest unsent state when the connection is backlogged.
+      while (session.latest && this.playbackCurrent(session)) {
+        const request = session.latest;
+        session.latest = undefined;
+        const encrypted = await encryptText(session.context.key, JSON.stringify({ kind: "playback_update",
+          attemptId: session.id, sequence: ++session.sequence, request }));
+        if (!this.playbackCurrent(session)) return;
+        const delivered = await this.options.send({ type: "video_packet", keyEpoch: session.context.keyEpoch, ...encrypted },
+          session.context.peerId, () => this.playbackCurrent(session));
+        if (!delivered && this.playbackCurrent(session)) throw new Error("对方已离线，播放同步已停止");
+      }
+    } catch (cause) {
+      if (!this.playbackCurrent(session)) return;
+      this.clearPlayback();
+      this.options.onState(this.state);
+      throw cause;
+    } finally {
+      session.sending = false;
+    }
+  }
+
+  async stopPlayback(): Promise<void> {
+    const session = this.playback;
+    if (!session) return;
+    this.clearPlayback();
+    this.options.onState(this.state);
+    const { context } = session;
+    const current = () => {
+      const live = this.options.context();
+      return !this.playback && live?.key === context.key &&
+        live.peerId === context.peerId && live.keyEpoch === context.keyEpoch;
+    };
+    if (!current()) return;
+    const encrypted = await encryptText(context.key, JSON.stringify({ kind: "playback_stop", attemptId: session.id }));
+    if (current()) await this.options.send({ type: "video_packet", keyEpoch: context.keyEpoch, ...encrypted }, context.peerId, current);
+  }
+
+  private handlePlayback(body: Body): boolean {
+    if (body.kind !== "playback_update" && body.kind !== "playback_stop") return false;
+    const session = this.playback;
+    if (!session || !this.playbackCurrent(session) || body.attemptId !== session.id) return true;
+    if (body.kind === "playback_stop") {
+      this.clearPlayback();
+      this.options.onState(this.state);
+      return true;
+    }
+    if (session.role !== "follower" || !Number.isSafeInteger(body.sequence) || body.sequence! <= session.sequence ||
+      !validSyncRequest(body.request) || body.request.kind !== "playback") return true;
+    session.sequence = body.sequence!;
+    this.state = { ...this.state, playback: { id: session.id, role: "follower", remote: body.request } };
+    this.options.onState(this.state);
+    return true;
   }
 
   private syncCurrent(task: SyncTask) {
@@ -154,6 +262,12 @@ export class VideoTransfer {
     if (this.syncTimer) clearTimeout(this.syncTimer);
     this.syncTimer = undefined;
     this.syncTask = null;
+    if (!error && task.request.kind === "playback") {
+      this.playback = { id: task.attemptId, role: task.direction === "sending" ? "host" : "follower",
+        context: { ...task.context }, sequence: 0 };
+      this.state = { ...this.state, playback: { id: task.attemptId, role: this.playback.role,
+        remote: this.playback.role === "follower" ? task.request : undefined } };
+    }
     this.remember(task.attemptId);
     this.emitSync({ phase: error ? "error" : "complete", request: task.request, error });
   }
@@ -269,6 +383,7 @@ export class VideoTransfer {
   }
 
   private arm(task: Task) {
+    if (task.batch) this.armBatch(task.batch);
     if (task.sync && this.syncTask === task.sync) this.armSync(task.sync);
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
@@ -307,6 +422,7 @@ export class VideoTransfer {
 
   private fail(error: string, notify = false) {
     const task = this.task;
+    this.releaseBatch(notify ? error : undefined);
     if (this.syncTask) this.finishSync(this.syncTask, error);
     // Capture the already-encrypted cancellation before invalidating the task.
     if (notify && task && this.current(task)) {
@@ -336,6 +452,8 @@ export class VideoTransfer {
   }
 
   reset() {
+    this.clearPlayback();
+    this.releaseBatch();
     if (this.syncTask) this.remember(this.syncTask.attemptId);
     if (this.syncTimer) clearTimeout(this.syncTimer);
     this.syncTimer = undefined;
@@ -356,7 +474,7 @@ export class VideoTransfer {
   onStorageCleared(generation: number) {
     if (!Number.isSafeInteger(generation) || generation <= this.observedStorageGeneration) return;
     this.observedStorageGeneration = generation;
-    const activeGeneration = this.task?.storageGeneration ?? this.preparing?.storageGeneration;
+    const activeGeneration = this.task?.storageGeneration ?? this.preparing?.storageGeneration ?? this.batch?.storageGeneration;
     if (activeGeneration !== undefined && activeGeneration < generation) this.reset();
   }
 
@@ -381,7 +499,136 @@ export class VideoTransfer {
   cancel() { this.fail("本次视频分享已取消", true); }
 
   private busy(): boolean {
-    return Boolean(this.syncTask || this.task || this.preparing || this.state.phase === "preparing");
+    return Boolean(this.batch || this.syncTask || this.task || this.preparing || this.state.phase === "preparing");
+  }
+
+  private batchCurrent(batch: BatchTask) {
+    const context = this.options.context();
+    return this.batch === batch && batch.generation === this.generation && context?.peerId === batch.context.peerId &&
+      context.key === batch.context.key && context.keyEpoch === batch.context.keyEpoch;
+  }
+
+  private armBatch(batch: BatchTask) {
+    if (this.batchTimer) clearTimeout(this.batchTimer);
+    this.batchTimer = setTimeout(() => {
+      if (this.batchCurrent(batch)) this.fail("批量视频传输超时，请重新上传", true);
+    }, TRANSFER_TIMEOUT_MS);
+  }
+
+  private async sendBatch(batch: BatchTask, body: Body) {
+    if (!this.batchCurrent(batch)) return;
+    const encrypted = await encryptText(batch.context.key, JSON.stringify(body));
+    if (!this.batchCurrent(batch)) return;
+    const delivered = await this.options.send({ type: "video_packet", keyEpoch: batch.context.keyEpoch, ...encrypted },
+      batch.context.peerId, () => this.batchCurrent(batch));
+    if (!delivered && this.batchCurrent(batch)) throw new Error("对方已离线，请稍后重新上传");
+  }
+
+  private releaseBatch(notify?: string) {
+    const batch = this.batch;
+    if (!batch) return;
+    if (notify && this.batchCurrent(batch)) {
+      const { context } = batch;
+      void encryptText(context.key, JSON.stringify({ kind: "batch_cancel", attemptId: batch.attemptId, reason: notify }))
+        .then(encrypted => this.options.send({ type: "video_packet", keyEpoch: context.keyEpoch, ...encrypted }, context.peerId, () => {
+          const live = this.options.context();
+          return live?.key === context.key && live.peerId === context.peerId && live.keyEpoch === context.keyEpoch;
+        })).catch(() => {});
+    }
+    this.batch = null;
+    batch.abort.abort();
+    if (this.batchTimer) clearTimeout(this.batchTimer);
+    this.batchTimer = undefined;
+    this.remember(batch.attemptId);
+    for (const video of batch.videos) {
+      void releaseVideo(this.options.scope, video.id, batch.attemptId).catch(() => {});
+    }
+  }
+
+  /** Sequential local encoding bounds memory; one encrypted manifest requests consent for the whole batch. */
+  async shareBatch(files: readonly File[], { compress = false } = {}): Promise<void> {
+    if (files.length === 1) return this.share(files[0], { compress });
+    if (this.busy()) throw new Error("请先完成当前视频操作");
+    if (files.length < 2 || files.length > MAX_SAVED_VIDEOS) throw new Error("每次请选择 2–8 个视频");
+    const context = this.options.context();
+    if (!context) throw new Error("请等待对方上线并建立加密连接");
+    const batch: BatchTask = { attemptId: generateMessageId(), context: { ...context }, generation: this.generation,
+      direction: "sending", names: files.map(file => file.name), videos: [], index: 0, accepted: false, abort: new AbortController() };
+    this.batch = batch;
+    this.emit({ phase: "preparing", direction: "sending", name: files[0].name, progress: 0 });
+    try {
+      const storageGeneration = await this.captureStorageGeneration(batch.generation);
+      if (storageGeneration === undefined || !this.batchCurrent(batch)) return;
+      batch.storageGeneration = storageGeneration;
+      const existing = await listVideos(this.options.scope);
+      if (!this.batchCurrent(batch)) return;
+      if (existing.length + files.length > MAX_SAVED_VIDEOS) throw new Error("本房间最多保存 8 个视频，请减少选择或先移除本机视频");
+      for (let index = 0; index < files.length; index++) {
+        if (!this.batchCurrent(batch)) return;
+        batch.index = index;
+        const file = files[index];
+        this.emit({ phase: compress ? "compressing" : "preparing", direction: "sending", name: file.name, progress: 0 });
+        let buffer = await snapshotMp4(file, compress ? VIDEO_MAX_COMPRESSION_INPUT_BYTES : VIDEO_MAX_BYTES);
+        if (!this.batchCurrent(batch)) return;
+        if (compress) {
+          const snapshot = new File([buffer], file.name, { type: "video/mp4", lastModified: file.lastModified });
+          const result = await compressVideo(snapshot, { signal: batch.abort.signal, onProgress: progress => {
+            if (this.batchCurrent(batch)) this.emit({ phase: "compressing", direction: "sending", name: file.name, progress });
+          } });
+          if (!this.batchCurrent(batch)) return;
+          if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 25 MiB，请先裁剪视频再上传");
+          if (result.compressed) buffer = await snapshotMp4(result.file);
+        }
+        if (!this.batchCurrent(batch)) return;
+        const blob = new Blob([buffer], { type: "video/mp4" });
+        const video = { id: generateMessageId(), name: file.name, size: blob.size, sha256: await sha256Base64Url(new Uint8Array(buffer)) };
+        if (!this.batchCurrent(batch)) return;
+        batch.videos.push(video);
+        await reserveVideo(this.options.scope, video.id, batch.attemptId, storageGeneration);
+        if (!this.batchCurrent(batch)) { await releaseVideo(this.options.scope, video.id, batch.attemptId); return; }
+        await saveVideo(this.options.scope, video, blob, batch.attemptId);
+      }
+      if (!this.batchCurrent(batch) || !await this.checkStorageGeneration(storageGeneration, batch.generation)) return;
+      batch.index = 0;
+      this.armBatch(batch);
+      this.emit({ phase: "offered", direction: "sending", name: files[0].name, progress: 0 });
+      await this.sendBatch(batch, { kind: "batch_offer", attemptId: batch.attemptId, videos: batch.videos });
+    } catch (cause) {
+      if (this.batch === batch) this.fail(message(cause), true);
+    }
+  }
+
+  private async sendBatchVideo(batch: BatchTask) {
+    if (!this.batchCurrent(batch) || batch.storageGeneration === undefined) return;
+    const video = batch.videos[batch.index];
+    const blob = await readVideo(this.options.scope, video.id);
+    if (!this.batchCurrent(batch)) return;
+    if (!blob) throw new Error("待发送的视频已从本机移除");
+    if (!await this.checkStorageGeneration(batch.storageGeneration, batch.generation)) return;
+    const attemptId = generateMessageId();
+    const task = this.startOffer(video, blob, attemptId, batch.context, batch.storageGeneration);
+    task.batch = batch;
+    this.armBatch(batch);
+    await this.send(task, { kind: "offer", attemptId, video, batchAttemptId: batch.attemptId });
+  }
+
+  private async acceptBatch(batch: BatchTask) {
+    if (!this.batchCurrent(batch) || batch.direction !== "receiving" || batch.accepted) return;
+    batch.accepted = true;
+    try {
+      const generation = await this.captureStorageGeneration(batch.generation);
+      if (generation === undefined || !this.batchCurrent(batch)) return;
+      batch.storageGeneration = generation;
+      for (const video of batch.videos) {
+        await reserveVideo(this.options.scope, video.id, batch.attemptId, generation);
+        if (!this.batchCurrent(batch)) { await releaseVideo(this.options.scope, video.id, batch.attemptId); return; }
+      }
+      this.armBatch(batch);
+      this.emit({ phase: "transferring", direction: "receiving", name: batch.names[0], progress: 0 });
+      await this.sendBatch(batch, { kind: "batch_accept", attemptId: batch.attemptId });
+    } catch (cause) {
+      if (this.batch === batch) this.fail(message(cause), true);
+    }
   }
 
   async share(file: File, { compress = false } = {}): Promise<void> {
@@ -447,6 +694,7 @@ export class VideoTransfer {
   }
 
   async accept(): Promise<void> {
+    if (!this.task && this.batch?.direction === "receiving" && !this.batch.accepted) return this.acceptBatch(this.batch);
     const task = this.task;
     if (!task || task.direction !== "receiving" || this.state.phase !== "incoming" || task.accepted) return;
     task.accepted = true;
@@ -499,7 +747,46 @@ export class VideoTransfer {
     await this.send(task, { kind: "chunk", id: task.video.id, attemptId: task.attemptId, index, data: bytesToBase64Url(bytes) });
   }
 
+  private async handleBatch(body: Body, context: Context): Promise<boolean> {
+    if (body.kind === "batch_offer") {
+      if (!Array.isArray(body.videos) || body.videos.length < 2 || body.videos.length > MAX_SAVED_VIDEOS ||
+        !body.videos.every(validVideo) || new Set(body.videos.map(video => video.id)).size !== body.videos.length) {
+        throw new Error("批量视频列表无效");
+      }
+      if ((this.seen.get(body.attemptId) ?? 0) > Date.now() || this.batch?.attemptId === body.attemptId) return true;
+      if (this.busy()) {
+        const generation = this.generation;
+        const encrypted = await encryptText(context.key, JSON.stringify({ kind: "batch_cancel", attemptId: body.attemptId, reason: "对方正在进行视频操作，请稍后重试" }));
+        await this.options.send({ type: "video_packet", keyEpoch: context.keyEpoch, ...encrypted }, context.peerId, () => {
+          const live = this.options.context();
+          return this.generation === generation && live?.key === context.key && live.peerId === context.peerId && live.keyEpoch === context.keyEpoch;
+        });
+        this.remember(body.attemptId);
+        return true;
+      }
+      const batch: BatchTask = { attemptId: body.attemptId, context: { ...context }, generation: this.generation,
+        direction: "receiving", videos: body.videos.map(({ id, name, size, sha256 }) => ({ id, name, size, sha256 })),
+        names: body.videos.map(video => video.name), index: 0, accepted: false, abort: new AbortController() };
+      this.batch = batch;
+      this.armBatch(batch);
+      this.emit({ phase: "incoming", direction: "receiving", name: batch.names[0], progress: 0 });
+      return true;
+    }
+    if (body.kind !== "batch_accept" && body.kind !== "batch_cancel") return false;
+    const batch = this.batch;
+    if (!batch || !this.batchCurrent(batch) || body.attemptId !== batch.attemptId) return true;
+    if (body.kind === "batch_cancel") {
+      this.fail(typeof body.reason === "string" ? body.reason.slice(0, 160) : "对方取消了批量视频传输");
+    } else if (batch.direction === "sending" && !batch.accepted) {
+      batch.accepted = true;
+      await this.sendBatchVideo(batch);
+    }
+    return true;
+  }
+
   private async handle(body: Body, context: Context) {
+    if (this.handlePlayback(body)) return;
+    if (await this.handleBatch(body, context)) return;
     if (body.kind === "sync_offer") {
       if (!validSyncRequest(body.request)) return;
       if ((this.seen.get(body.attemptId) ?? 0) > Date.now() || this.syncTask?.attemptId === body.attemptId) return;
@@ -534,10 +821,15 @@ export class VideoTransfer {
       if ((this.seen.get(body.attemptId) ?? 0) > Date.now()) return;
       if (this.task?.attemptId === body.attemptId) return;
       const sync = this.syncTask;
+      const batch = this.batch;
+      const expectedBatchVideo = batch?.videos[batch.index];
+      const batchMatch = batch && this.batchCurrent(batch) && batch.direction === "receiving" && batch.accepted && !this.task &&
+        body.batchAttemptId === batch.attemptId && body.video.id === expectedBatchVideo?.id &&
+        body.video.sha256 === expectedBatchVideo.sha256 && body.video.size === expectedBatchVideo.size;
       const syncMatch = sync && this.syncCurrent(sync) && sync.direction === "receiving" &&
         this.state.sync?.phase === "waiting-video" && !this.task && body.syncAttemptId === sync.attemptId &&
         sync.request.kind === "playback" && body.video.id === sync.request.video.id && body.video.sha256 === sync.request.video.sha256;
-      if (!syncMatch && (this.busy() || body.syncAttemptId !== undefined)) {
+      if (!batchMatch && !syncMatch && (this.busy() || body.syncAttemptId !== undefined || body.batchAttemptId !== undefined)) {
         const existing = this.task;
         // Explicitly reject the new offer without replacing an ongoing task.
         const encrypted = await encryptText(context.key, JSON.stringify({kind:"cancel",id:body.video.id,attemptId:body.attemptId,reason:"对方正在分享其他视频，请稍后重试"}));
@@ -548,12 +840,13 @@ export class VideoTransfer {
       }
       const generation = this.generation;
       const storageGeneration = await this.captureStorageGeneration(generation);
-      if (storageGeneration === undefined || (syncMatch ? !this.syncCurrent(sync) : this.busy())) return;
+      if (storageGeneration === undefined || (batchMatch ? !this.batchCurrent(batch) : syncMatch ? !this.syncCurrent(sync) : this.busy())) return;
       const { id, name, size, sha256 } = body.video;
-      const task: Task = { video: { id, name, size, sha256 }, attemptId: body.attemptId, context, direction: "receiving", chunks: [], next: 0, accepted: false, generation: this.generation, storageGeneration, reservationOwner: generateMessageId(), sync: syncMatch ? sync : undefined };
+      const task: Task = { video: { id, name, size, sha256 }, attemptId: body.attemptId, context, direction: "receiving", chunks: [], next: 0, accepted: false, generation: this.generation, storageGeneration, reservationOwner: batchMatch ? batch.attemptId : generateMessageId(), sync: syncMatch ? sync : undefined, batch: batchMatch ? batch : undefined };
       this.task = task;
       this.arm(task);
       this.emit({phase:"incoming",direction:"receiving",name:task.video.name,progress:0});
+      if (batchMatch) await this.accept();
       return;
     }
     const task = this.task;
@@ -599,6 +892,19 @@ export class VideoTransfer {
   private complete(task: Task) {
     this.task = null;
     this.release(task);
+    if (task.batch && this.batchCurrent(task.batch)) {
+      const batch = task.batch;
+      batch.index++;
+      if (batch.index < batch.videos.length) {
+        this.emit({ phase: "transferring", direction: task.direction, name: batch.names[batch.index], progress: 0 });
+        if (task.direction === "sending") void this.sendBatchVideo(batch).catch(cause => {
+          if (this.batch === batch) this.fail(message(cause), true);
+        });
+        else this.armBatch(batch);
+        return;
+      }
+      this.releaseBatch();
+    }
     this.emit({phase:"complete",direction:task.direction,name:task.video.name,progress:1});
     if (task.sync) {
       this.armSync(task.sync);
