@@ -9,7 +9,7 @@ type Totals = { count: number; bytes: number };
 const DATABASE = 'elm-chat-videos';
 const DATA_STORES = ['videos', 'blobs', 'reservations'];
 const STORES = [...DATA_STORES, 'state'];
-export const MAX_SAVED_VIDEOS = 8;
+export const MAX_SAVED_VIDEOS = 12;
 export const VIDEO_RESERVATION_MS = 30 * 60 * 1000;
 export type VideoStorageChange = 'changed' | 'clear-all';
 export class VideoReservationConflict extends Error {
@@ -176,7 +176,7 @@ export function reserveVideo(scope: VideoScope, id: string, attemptId: string, e
             }
           }
           if (!occupied.has(JSON.stringify(key(scope, id))) && occupied.size >= MAX_SAVED_VIDEOS) {
-            fail(new Error('本房间已保存或正在接收 8 个视频，请先移除一个本机视频。'));
+            fail(new Error(`本房间已保存或正在接收 ${MAX_SAVED_VIDEOS} 个视频，请先移除一个本机视频。`));
             return;
           }
           store('reservations').put({ ...scope, id, attemptId, expiresAt: now + VIDEO_RESERVATION_MS });

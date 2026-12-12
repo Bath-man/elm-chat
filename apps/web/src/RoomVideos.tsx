@@ -81,6 +81,7 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   const [syncOpen, setSyncOpen] = useState(false);
   const [syncToast, setSyncToast] = useState(false);
   const [playbackBlocked, setPlaybackBlocked] = useState<HTMLVideoElement>();
+  const [playingUrl, setPlayingUrl] = useState<string>();
   const [removing, setRemoving] = useState<string>();
   const [removalPreview, setRemovalPreview] = useState<{ request: VideoSyncRequest; videos: SavedVideo[] }>();
   const input = useRef<HTMLInputElement>(null);
@@ -196,6 +197,9 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   }, [scope.roomId, scope.sessionId, selectedId, enabled]);
 
   const url = source && source.id === selectedId ? source.url : undefined;
+  const isPlaying = url !== undefined && url === playingUrl;
+  const showPlaybackButton = playbackRole !== 'follower' || (remoteVideo?.id === selectedId && remote && !remote.paused && !isPlaying);
+  const playbackLabel = isPlaying ? '暂停视频' : '播放视频';
 
   function playbackSnapshot(video: HTMLVideoElement, item: SavedVideo): VideoPlaybackSnapshot | undefined {
     if (video.readyState < 1 || !Number.isFinite(video.currentTime)) return;
@@ -252,8 +256,25 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
     void requestVideoPlayback(video);
   }
 
+  function togglePlayback() {
+    const video = player.current;
+    if (!video) return;
+    setError('');
+    if (!video.paused && !video.ended) {
+      if (playbackRole !== 'follower') video.pause();
+      return;
+    }
+    // Invoke play directly in the trusted button click, before any async work.
+    void video.play().catch(cause => {
+      if (player.current !== video || (cause instanceof DOMException && cause.name === 'AbortError')) return;
+      setError(cause instanceof DOMException && cause.name === 'NotAllowedError'
+        ? '浏览器阻止了播放，请检查 Via 的视频播放设置或用 Chrome 试播。'
+        : '无法播放此视频，请检查浏览器是否支持此视频编码。');
+    });
+  }
+
   function sizePlayer(video: HTMLVideoElement) {
-    if (video.videoWidth && video.videoHeight) video.style.setProperty('--video-aspect', String(video.videoWidth / video.videoHeight));
+    if (video.videoWidth && video.videoHeight) video.parentElement?.style.setProperty('--video-aspect', String(video.videoWidth / video.videoHeight));
   }
 
   function openList() {
@@ -394,28 +415,34 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
     </div>}
     <div className="video-toast" role="status" aria-atomic="true">{syncToast && <span>同步完成</span>}</div>
     {remote && !remoteVideo && <p className="video-transfer-status" role="status">本机缺少「{remote.video.name}」，接收该视频后继续同步。</p>}
-    {remote && !remote.paused && playbackBlocked && <p className="video-transfer-status" role="status">请点击播放器继续同步播放。</p>}
+    {remote && !remote.paused && playbackBlocked && <p className="video-transfer-status" role="status">请点「播放视频」继续同步。</p>}
     {selected && <div className="video-player-area" id="room-video-player" hidden={!playerVisible}>
-      {url ? <video key={selected.id} ref={player} src={url} controls playsInline preload="metadata" aria-label="视频播放器" title={selected.name}
-        onPlay={event => { setPlaybackBlocked(undefined); publishPlayback(event.currentTarget); }}
-        onPlaying={event => publishPlayback(event.currentTarget)}
-        onPause={event => publishPlayback(event.currentTarget)}
-        onSeeked={event => publishPlayback(event.currentTarget)}
-        onEnded={event => publishPlayback(event.currentTarget)}
-        onTimeUpdate={event => positions.current.set(selected.id, event.currentTarget.currentTime)} onResize={event => sizePlayer(event.currentTarget)} onLoadedMetadata={event => {
-        sizePlayer(event.currentTarget);
-        const pending = pendingSync.current;
-        if (pending?.id === selected.id) { void applyPlayback(event.currentTarget, pending); return; }
-        if (remoteVideo?.id === selected.id && remote) { applyRemotePlayback(event.currentTarget, remote); return; }
-        const position = positions.current.get(selected.id);
-        if (position && Number.isFinite(event.currentTarget.duration) && position < event.currentTarget.duration) event.currentTarget.currentTime = position;
-        if (pendingPlay.current === selected.id) playSelected(event.currentTarget);
-        publishPlayback(event.currentTarget);
-      }} onError={() => {
-        const message = '无法播放本机副本。请尝试重新上传原文件，建议使用 H.264 编码的 MP4。';
-        if (pendingSync.current?.id === selected.id) pendingSync.current.finish(new Error(message));
-        setError(message);
-      }} /> : <p role="status" className="video-now-playing">正在读取视频…</p>}
+      {url ? <div className="video-player-frame">
+        <video key={selected.id} ref={player} src={url} controls playsInline preload="metadata" aria-label="视频播放器" title={selected.name}
+          onPlay={event => { setPlayingUrl(url); setPlaybackBlocked(undefined); publishPlayback(event.currentTarget); }}
+          onPlaying={event => publishPlayback(event.currentTarget)}
+          onPause={event => { setPlayingUrl(undefined); publishPlayback(event.currentTarget); }}
+          onSeeked={event => publishPlayback(event.currentTarget)}
+          onEnded={event => { setPlayingUrl(undefined); publishPlayback(event.currentTarget); }}
+          onEmptied={() => setPlayingUrl(undefined)}
+          onTimeUpdate={event => positions.current.set(selected.id, event.currentTarget.currentTime)} onResize={event => sizePlayer(event.currentTarget)} onLoadedMetadata={event => {
+            sizePlayer(event.currentTarget);
+            const pending = pendingSync.current;
+            if (pending?.id === selected.id) { void applyPlayback(event.currentTarget, pending); return; }
+            if (remoteVideo?.id === selected.id && remote) { applyRemotePlayback(event.currentTarget, remote); return; }
+            const position = positions.current.get(selected.id);
+            if (position && Number.isFinite(event.currentTarget.duration) && position < event.currentTarget.duration) event.currentTarget.currentTime = position;
+            if (pendingPlay.current === selected.id) playSelected(event.currentTarget);
+            publishPlayback(event.currentTarget);
+          }} onError={() => {
+            setPlayingUrl(undefined);
+            const message = '无法播放本机副本。请尝试重新上传原文件，建议使用 H.264 编码的 MP4。';
+            if (pendingSync.current?.id === selected.id) pendingSync.current.finish(new Error(message));
+            setError(message);
+        }} />
+        {showPlaybackButton && <button type="button" className="video-playback-button" aria-label={playbackLabel} title={playbackLabel}
+          onClick={togglePlayback}><span aria-hidden="true">{isPlaying ? 'Ⅱ' : '▶'}</span></button>}
+      </div> : <p role="status" className="video-now-playing">正在读取视频…</p>}
     </div>}
     {state.error && <p className="error-text video-error" role="alert">{state.error}</p>}
     {error && <p className="error-text video-error" role="alert">{error}</p>}

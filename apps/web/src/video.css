@@ -25,7 +25,9 @@
 .video-help { font-size: 11px; color: #707070; }
 .video-player-area { min-width: 0; text-align: center; }
 .video-now-playing { font-size: 12px; }
-.video-player-area video { display: block; width: min(100%, calc(48dvh * var(--video-aspect, 1.7778))); height: auto; margin-inline: auto; background: #111; }
+.video-player-frame { position: relative; width: min(100%, calc(48dvh * var(--video-aspect, 1.7778))); margin-inline: auto; }
+.video-player-frame video { display: block; width: 100%; height: auto; background: #111; }
+.video-player-frame .video-playback-button { position: absolute; inset: 6px auto auto 6px; min-height: 36px; min-width: 36px; padding: 0; border: 1px solid #fff8; border-radius: 8px; color: #fff; background: #111d; }
 .video-actions button, .video-transfer-status button, .video-delete-confirm button { font-size: 12px; min-height: 28px; padding: 2px 6px; border-radius: 7px; }
 .video-transfer-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 6px 2px; font-size: 12px; line-height: 1.25; }
 .video-transfer-status button { min-height: 26px; padding-inline: 4px; }
@@ -41,7 +43,7 @@
 .video-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 0; border-top: 1px solid #ddd; }
 :root[data-theme=dark] .video-list li { border-color: #444; }
 .video-item-name { flex: 1; min-width: 80px; font-size: 13px; overflow-wrap: anywhere; }
-.video-cover { position: relative; display: grid; place-items: center; flex: 0 0 128px; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 6px; background: #282b29; color: #fff; font-size: 12px; }
+.video-cover { position: relative; display: grid; place-items: center; flex: 0 0 112px; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 6px; background: #282b29; color: #fff; font-size: 12px; }
 .video-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .video-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .video-actions button[aria-pressed=true] { border-color: currentColor; font-weight: 650; }

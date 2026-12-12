@@ -84,6 +84,12 @@ async function startPlaying(page, name) {
   });
   return player(page).getAttribute('src');
 }
+async function clickPlayControl(page) {
+  const box = await player(page).boundingBox();
+  assert.ok(box, 'Player should be visible before using native controls');
+  // Chromium renders the native play button one control bar above the timeline.
+  await page.mouse.click(box.x + 24, box.y + box.height - 48);
+}
 
 try {
   const fixture = join(tmp, 'test.mp4');
@@ -190,8 +196,12 @@ try {
   await open(bob);
   await play(bob,'third-private.mp4').waitFor();
   assert.equal(await videoList(bob).getByRole('listitem').count(),3);
-  await videoList(bob).locator('.video-cover img').first().waitFor();
+  const cover = videoList(bob).locator('.video-cover img').first();
+  await cover.waitFor();
+  assert.ok((await cover.boundingBox()).height <= 64, 'Video cover keeps the list row compact');
   await close(bob);
+  await waitClosed(bob);
+  assert.match(await button(bob, '本房间视频').textContent(), /3\/12$/);
   const other = await newPage(aliceContext);
   await createRoom(other);
   await open(other);
@@ -231,7 +241,8 @@ try {
     return element?.paused && Math.abs(element.currentTime - 1) < 0.15;
   });
   await player(bob).evaluate(element => { element.muted = true; });
-  await player(alice).evaluate(async element => { element.muted = true; await element.play(); });
+  await player(alice).evaluate(element => { element.muted = true; });
+  await clickPlayControl(alice);
   await alice.waitForFunction(() => {
     const element = document.querySelector('video[aria-label="视频播放器"]');
     return element && !element.paused && element.currentTime > 1.5;
@@ -243,7 +254,8 @@ try {
   await player(alice).evaluate(element => element.pause());
   await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused);
   // Resume again and verify the host stays in control even if the follower pauses locally.
-  await player(alice).evaluate(element => element.play());
+  await button(alice, '播放视频').click();
+  await button(alice, '暂停视频').waitFor();
   await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused === false);
   const resumedFrom = await player(alice).evaluate(element => element.currentTime);
   await player(bob).evaluate(element => element.pause());
@@ -252,7 +264,7 @@ try {
     return element && !element.paused && element.currentTime > time + 0.6;
   }, resumedFrom);
   await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused === false);
-  await player(alice).evaluate(element => element.pause());
+  await button(alice, '暂停视频').click();
   await bob.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused === true);
   await open(alice);
   await play(alice, 'alice-private-one.mp4').click();

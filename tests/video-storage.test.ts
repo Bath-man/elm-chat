@@ -45,12 +45,24 @@ describe('local room video storage', () => {
     expect(await promise).toEqual([{ ...video, savedAt: 100 }]);
   });
 
+  it('allows the twelfth room slot even across browser identities', async () => {
+    const storage = database();
+    const promise = reserveVideo(scope, 'new', 'attempt');
+    void promise.catch(() => {});
+    await storage.open();
+    storage.answer(0, Array.from({ length: 11 }, (_, i) => ({ ...scope, id: String(i), sessionId: 'other' })));
+    storage.answer(1, []);
+    expect(storage.stores.get('reservations').put).toHaveBeenCalledOnce();
+    storage.transaction.oncomplete();
+    await promise;
+  });
+
   it('counts saved videos and live reservations across room identities before reserving', async () => {
     const storage = database();
     const promise = reserveVideo(scope, 'new', 'attempt');
-    const rejected = expect(promise).rejects.toThrow('8');
+    const rejected = expect(promise).rejects.toThrow('12');
     await storage.open();
-    storage.answer(0, Array.from({ length: 7 }, (_, i) => ({ ...scope, id: String(i), sessionId: 'other' })));
+    storage.answer(0, Array.from({ length: 11 }, (_, i) => ({ ...scope, id: String(i), sessionId: 'other' })));
     storage.answer(1, [{ ...scope, id: 'pending', attemptId: 'old', expiresAt: Date.now() + 60_000 }]);
     expect(storage.transaction.abort).toHaveBeenCalledOnce();
     storage.transaction.onabort();
@@ -62,7 +74,7 @@ describe('local room video storage', () => {
     const storage = database();
     const promise = reserveVideo(scope, 'one', 'attempt');
     await storage.open();
-    storage.answer(0, Array.from({ length: 8 }, (_, i) => ({ ...scope, id: i === 0 ? 'one' : String(i) })));
+    storage.answer(0, Array.from({ length: 12 }, (_, i) => ({ ...scope, id: i === 0 ? 'one' : String(i) })));
     storage.answer(1, [{ ...scope, id: 'expired', attemptId: 'old', expiresAt: 1 }]);
     expect(storage.stores.get('reservations').delete).toHaveBeenCalledWith(['room', 'session', 'expired']);
     expect(storage.stores.get('reservations').put).toHaveBeenCalledWith(expect.objectContaining({ ...scope, id: 'one', attemptId: 'attempt' }));

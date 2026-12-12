@@ -7,11 +7,12 @@ const storage = vi.hoisted(() => ({
   reservations: new Set<string>(),
   generation: 0,
 }));
-vi.mock("../apps/web/src/video-storage", () => {
+vi.mock("../apps/web/src/video-storage", async (importOriginal) => {
+  const { MAX_SAVED_VIDEOS } = await importOriginal<typeof import("../apps/web/src/video-storage")>();
   const itemKey = (scope: {roomId:string;sessionId:string}, id:string) => scope.roomId + "/" + scope.sessionId + "/" + id;
   class VideoReservationConflict extends Error {}
   return {
-    MAX_SAVED_VIDEOS: 8,
+    MAX_SAVED_VIDEOS,
     VideoReservationConflict,
     readVideoStorageGeneration: vi.fn(async () => storage.generation),
     reserveVideo: vi.fn(async (scope, id, attempt, expectedGeneration) => {
@@ -30,7 +31,7 @@ vi.mock("../apps/web/src/video-storage", () => {
     readVideo: vi.fn(async (scope,id) => storage.items.get(itemKey(scope,id))?.blob),
   };
 });
-import { readVideoStorageGeneration, reserveVideo } from "../apps/web/src/video-storage";
+import { MAX_SAVED_VIDEOS, readVideoStorageGeneration, reserveVideo } from "../apps/web/src/video-storage";
 import { compressVideo } from "../apps/web/src/video-compression";
 vi.mock("../apps/web/src/video-compression", () => ({ compressVideo: vi.fn(async (file: File) => ({ file, compressed: false })) }));
 import { VideoTransfer, VIDEO_CHUNK_BYTES } from "../apps/web/src/video-transfer";
@@ -62,6 +63,19 @@ beforeEach(() => { vi.clearAllMocks(); storage.items.clear(); storage.reservatio
 afterEach(() => { active.splice(0).forEach(controller=>controller.reset()); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("encrypted video batches", () => {
+  it("supports up to twelve videos in a single batch", async () => {
+    const { a, b } = await pair();
+    const files = Array.from({length:13}, (_, i) => movie(100, `clip-${i}.mp4`));
+    await expect(a.shareBatch(files)).rejects.toThrow("2–12");
+    await a.shareBatch(files.slice(0,12));
+    await waitFor(() => b.state.phase === "incoming");
+    expect(b.state.batch?.total).toBe(12);
+    await b.accept();
+    await waitFor(() => a.state.phase === "complete" && b.state.phase === "complete");
+    expect(storage.items.size).toBe(24);
+    expect(storage.reservations.size).toBe(0);
+  });
+
   it("requests consent once and sends every video sequentially", async () => {
     const { a, b, packets, key } = await pair();
     await a.shareBatch([movie(100, "first.mp4"), movie(120, "second.mp4")]);
@@ -149,12 +163,12 @@ describe("encrypted video batches", () => {
 
   it("enforces the sender room capacity before reading files", async () => {
     const { a } = await pair();
-    for (let i = 0; i < 7; i++) storage.items.set(`room/a/${i}`, { video: { id: String(i), name: "old.mp4", size: 12, sha256: "x", savedAt: 1 }, blob: movie(12) });
+    for (let i = 0; i < MAX_SAVED_VIDEOS - 1; i++) storage.items.set(`room/a/${i}`, { video: { id: String(i), name: "old.mp4", size: 12, sha256: "x", savedAt: 1 }, blob: movie(12) });
     const file = movie(100);
     const read = vi.spyOn(file, "arrayBuffer");
     await a.shareBatch([file, movie(120)]);
     expect(a.state.phase).toBe("error");
-    expect(a.state.error).toContain("8");
+    expect(a.state.error).toContain(String(MAX_SAVED_VIDEOS));
     expect(read).not.toHaveBeenCalled();
   });
 

@@ -7,11 +7,12 @@ const storage = vi.hoisted(() => ({
   reservations: new Set<string>(),
   generation: 0,
 }));
-vi.mock("../apps/web/src/video-storage", () => {
+vi.mock("../apps/web/src/video-storage", async (importOriginal) => {
+  const { MAX_SAVED_VIDEOS } = await importOriginal<typeof import("../apps/web/src/video-storage")>();
   const itemKey = (scope: {roomId:string;sessionId:string}, id:string) => scope.roomId + "/" + scope.sessionId + "/" + id;
   class VideoReservationConflict extends Error {}
   return {
-    MAX_SAVED_VIDEOS: 8,
+    MAX_SAVED_VIDEOS,
     VideoReservationConflict,
     readVideoStorageGeneration: vi.fn(async () => storage.generation),
     reserveVideo: vi.fn(async (scope, id, attempt, expectedGeneration) => {
@@ -209,21 +210,31 @@ describe("encrypted video transfer", () => {
     await waitFor(()=>storage.reservations.size === 0);
   });
 
-  it("only sends one chunk until the receiver acknowledges it", async () => {
+  it("always fills a four-chunk window without sending past the acknowledgements", async () => {
     const key = await deriveRoomKey(generateRoomSecret());
     const sent: PeerVideoPacket[] = [];
     const context = {peerId:"b",key,keyEpoch:1};
     const a = new VideoTransfer({scope:{roomId:"room",sessionId:"a"},context:()=>context,
       send:async packet=>{sent.push(packet);return true;},onState:()=>{}});
     active.push(a);
-    await a.share(movie());
-    const offer = JSON.parse(await decryptText(key,sent[0].ciphertext,sent[0].nonce));
-    const encrypted = await encryptText(key,JSON.stringify({kind:"accept",attemptId:offer.attemptId,id:offer.video.id}));
-    a.receive({type:"video_packet",keyEpoch:1,...encrypted},"b");
-    await waitFor(()=>sent.length === 2);
-    await new Promise(resolve=>setTimeout(resolve,30));
-    expect(sent).toHaveLength(2);
-    expect(JSON.parse(await decryptText(key,sent[1].ciphertext,sent[1].nonce)).kind).toBe("chunk");
+    await a.share(movie(VIDEO_CHUNK_BYTES * 5 + 1));
+    const decode = async (packet: PeerVideoPacket) => JSON.parse(await decryptText(key,packet.ciphertext,packet.nonce));
+    const offer = await decode(sent[0]);
+    async function receive(body: object) {
+      const encrypted = await encryptText(key,JSON.stringify({attemptId:offer.attemptId,id:offer.video.id,...body}));
+      a.receive({type:"video_packet",keyEpoch:1,...encrypted},"b");
+    }
+    await receive({kind:"accept"});
+    await waitFor(()=>sent.length >= 5);
+    expect((await Promise.all(sent.slice(1).map(decode))).map(body=>body.index)).toEqual([0,1,2,3]);
+    await receive({kind:"ack",next:1});
+    await waitFor(()=>sent.length >= 6);
+    expect(await decode(sent[5])).toMatchObject({kind:"chunk",index:4});
+    expect(a.state.progress).toBeCloseTo(1/5);
+    for (let next=2; next<=6; next++) await receive({kind:"ack",next});
+    await waitFor(()=>sent.length >= 8);
+    expect(await decode(sent[6])).toMatchObject({kind:"chunk",index:5});
+    expect(await decode(sent[7])).toMatchObject({kind:"done"});
   });
 
   it("a clear-all invalidated reservation cannot be recreated by late completion", async () => {
@@ -409,7 +420,7 @@ describe("encrypted video synchronization", () => {
   it("rejects malformed sync data and a changed encryption context", async () => {
     const {a,b,key,bContext} = await pair();
     await expect(a.requestSync({ ...playback(), currentTime: -1 })).rejects.toThrow("无效");
-    const encrypted = await encryptText(key, JSON.stringify({kind:"sync_offer", attemptId:crypto.randomUUID(), request:{kind:"list",videos:Array(9).fill({id:crypto.randomUUID(),sha256:"a".repeat(43)})}}));
+    const encrypted = await encryptText(key, JSON.stringify({kind:"sync_offer", attemptId:crypto.randomUUID(), request:{kind:"list",videos:Array(13).fill({id:crypto.randomUUID(),sha256:"a".repeat(43)})}}));
     b.receive({type:"video_packet",keyEpoch:1,...encrypted}, "a");
     await new Promise(resolve => setTimeout(resolve, 30));
     expect(b.state.sync).toBeUndefined();

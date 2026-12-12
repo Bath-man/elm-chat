@@ -11,6 +11,7 @@ export const VIDEO_EVENT_MAX_AGE_MS = 120_000;
 const TRANSFER_TIMEOUT_MS = 60_000;
 const MAX_PACKET_CHARS = 128 * 1024;
 const MAX_QUEUED_PACKETS = 8;
+const VIDEO_CHUNK_WINDOW = 4;
 
 export type VideoSyncRequest =
   | { kind: "playback"; video: { id: string; name: string; sha256: string }; currentTime: number; paused: boolean }
@@ -48,6 +49,7 @@ type Task = {
   blob?: Blob;
   chunks: Uint8Array<ArrayBuffer>[];
   next: number;
+  sent?: number;
   accepted: boolean;
   generation: number;
   storageGeneration: number;
@@ -152,7 +154,7 @@ async function checkMp4(blob: Blob) {
 
 /**
  * One realtime transfer, independent of playback and the persisted video list.
- * A single acknowledged chunk is outstanding, bounding both browser queues.
+ * An acknowledged window keeps the connection busy with bounded queues.
  */
 export class VideoTransfer {
   state: VideoTransferState = { phase: "idle", progress: 0 };
@@ -572,7 +574,7 @@ export class VideoTransfer {
   async shareBatch(files: readonly File[], { compress = false } = {}): Promise<void> {
     if (files.length === 1) return this.share(files[0], { compress });
     if (this.busy()) throw new Error("请先完成当前视频操作");
-    if (files.length < 2 || files.length > MAX_SAVED_VIDEOS) throw new Error("每次请选择 2–8 个视频");
+    if (files.length < 2 || files.length > MAX_SAVED_VIDEOS) throw new Error(`每次请选择 2–${MAX_SAVED_VIDEOS} 个视频`);
     const context = this.options.context();
     if (!context) throw new Error("请等待对方上线并建立加密连接");
     const videos = files.map(file => ({ id: generateMessageId(), name: file.name, size: 0, sha256: "" }));
@@ -586,7 +588,7 @@ export class VideoTransfer {
       batch.storageGeneration = storageGeneration;
       const existing = await listVideos(this.options.scope);
       if (!this.batchCurrent(batch)) return;
-      if (existing.length + files.length > MAX_SAVED_VIDEOS) throw new Error("本房间最多保存 8 个视频，请减少选择或先移除本机视频");
+      if (existing.length + files.length > MAX_SAVED_VIDEOS) throw new Error(`本房间最多保存 ${MAX_SAVED_VIDEOS} 个视频，请减少选择或先移除本机视频`);
       for (const video of batch.videos) await reserveVideo(this.options.scope, video.id, batch.attemptId, storageGeneration);
       if (!this.batchCurrent(batch)) return;
       if (!this.batchCurrent(batch) || !await this.checkStorageGeneration(storageGeneration, batch.generation)) return;
@@ -755,17 +757,23 @@ export class VideoTransfer {
     }).finally(() => { this.queued--; });
   }
 
-  private async sendChunk(task: Task) {
-    if (!this.current(task) || !task.blob) return;
-    const index = task.next;
-    const start = index * VIDEO_CHUNK_BYTES;
-    if (start >= task.video.size) {
+  private async sendChunks(task: Task) {
+    const { blob } = task;
+    if (task.sent === undefined || !blob || !this.current(task)) return;
+    const total = Math.ceil(task.video.size / VIDEO_CHUNK_BYTES);
+    if (task.next === total) {
       await this.send(task, { kind: "done", id: task.video.id, attemptId: task.attemptId });
       return;
     }
-    const bytes = new Uint8Array(await task.blob.slice(start, start + VIDEO_CHUNK_BYTES).arrayBuffer());
-    if (!this.current(task)) return;
-    await this.send(task, { kind: "chunk", id: task.video.id, attemptId: task.attemptId, index, data: bytesToBase64Url(bytes) });
+    // This runs on the ordered receive queue, so accept/ack cannot interleave writes.
+    while (this.current(task) && task.sent < Math.min(total, task.next + VIDEO_CHUNK_WINDOW)) {
+      const index = task.sent;
+      const start = index * VIDEO_CHUNK_BYTES;
+      const bytes = new Uint8Array(await blob.slice(start, start + VIDEO_CHUNK_BYTES).arrayBuffer());
+      if (!this.current(task)) return;
+      await this.send(task, { kind: "chunk", id: task.video.id, attemptId: task.attemptId, index, data: bytesToBase64Url(bytes) });
+      task.sent++;
+    }
   }
 
   private async handleBatch(body: Body, context: Context): Promise<boolean> {
@@ -884,14 +892,15 @@ export class VideoTransfer {
     if (body.kind === "cancel") { this.fail(typeof body.reason === "string" ? body.reason.slice(0,160) : "对方取消了视频分享"); return; }
     if (body.kind === "accept" && task.direction === "sending" && !task.accepted) {
       task.accepted = true;
+      task.sent = 0;
       this.emit({phase:"transferring",direction:"sending",name:task.video.name,progress:0});
-      await this.sendChunk(task);
-    } else if (body.kind === "ack" && task.direction === "sending" && task.accepted) {
+      await this.sendChunks(task);
+    } else if (body.kind === "ack" && task.sent !== undefined) {
       if (!Number.isSafeInteger(body.next) || body.next !== task.next + 1 ||
-        body.next > Math.ceil(task.video.size / VIDEO_CHUNK_BYTES)) return;
+        body.next > task.sent) return;
       task.next = body.next;
       this.emit({phase:"transferring",direction:"sending",name:task.video.name,progress:Math.min(1,task.next * VIDEO_CHUNK_BYTES/task.video.size)});
-      await this.sendChunk(task);
+      await this.sendChunks(task);
     } else if (body.kind === "chunk" && task.direction === "receiving" && task.accepted) {
       if (body.index !== task.next || typeof body.data !== "string" || body.data.length > Math.ceil(VIDEO_CHUNK_BYTES/3)*4 ||
         !/^[A-Za-z0-9_-]+$/.test(body.data)) throw new Error("视频分块顺序或大小无效");
