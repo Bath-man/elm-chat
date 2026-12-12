@@ -590,7 +590,7 @@ export class VideoTransfer {
       this.emit({ phase: "compressing", direction: "sending", name: file.name, progress: 0 });
       let buffer = await snapshotVideo(file, VIDEO_MAX_COMPRESSION_INPUT_BYTES);
       if (!this.batchCurrent(batch)) return;
-      const result = await compressVideo(new File([buffer], file.name, { type: "video/mp4", lastModified: file.lastModified }), {
+      const result = await compressVideo(new File([buffer], file.name, { type: file.type, lastModified: file.lastModified }), {
         signal: batch.abort.signal,
         onProgress: progress => { if (this.batchCurrent(batch)) this.emit({ phase: "compressing", direction: "sending", name: file.name, progress }); }
       });
@@ -654,7 +654,7 @@ export class VideoTransfer {
       if (generation !== this.generation) return;
       this.preparing!.storageGeneration = storageGeneration;
       if (abort) {
-        const snapshot = new File([buffer], file.name, { type: "video/mp4", lastModified: file.lastModified });
+        const snapshot = new File([buffer], file.name, { type: file.type, lastModified: file.lastModified });
         const result = await compressVideo(snapshot, {
           signal: abort.signal,
           onProgress: progress => {
@@ -664,10 +664,10 @@ export class VideoTransfer {
         if (generation !== this.generation) return;
         if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 50 MiB，请先裁剪视频再上传");
         if (result.compressed) buffer = await snapshotMp4(result.file, VIDEO_MAX_BYTES);
-        else checkMp4Header(buffer);
         if (generation !== this.generation) return;
         this.emit({ phase: "preparing", direction: "sending", name: file.name, progress: 0 });
       }
+      checkMp4Header(buffer);
       const blob = new Blob([buffer], { type: "video/mp4" });
       await reserveVideo(this.options.scope, id, attemptId, storageGeneration);
       if (generation !== this.generation) { await releaseVideo(this.options.scope, id, attemptId); return; }
@@ -784,9 +784,16 @@ export class VideoTransfer {
       this.fail(typeof body.reason === "string" ? body.reason.slice(0, 160) : "对方取消了批量视频传输");
     } else if (batch.direction === "sending" && !batch.accepted) {
       batch.accepted = true;
-      await this.sendBatchVideo(batch);
+      this.startBatchVideo(batch);
     }
     return true;
+  }
+
+  private startBatchVideo(batch: BatchTask) {
+    // Encoding can take a while; keep the receive queue available for cancellation.
+    void this.sendBatchVideo(batch).catch(cause => {
+      if (this.batch === batch) this.fail(message(cause), true);
+    });
   }
 
   private async handle(body: Body, context: Context) {
@@ -902,9 +909,7 @@ export class VideoTransfer {
       batch.index++;
       if (batch.index < batch.videos.length) {
         this.emit({ phase: "transferring", direction: task.direction, name: batch.names[batch.index], progress: 0 });
-        if (task.direction === "sending") void this.sendBatchVideo(batch).catch(cause => {
-          if (this.batch === batch) this.fail(message(cause), true);
-        });
+        if (task.direction === "sending") this.startBatchVideo(batch);
         else this.armBatch(batch);
         return;
       }

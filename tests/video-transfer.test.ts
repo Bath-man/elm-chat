@@ -139,7 +139,7 @@ describe("encrypted video transfer", () => {
     Object.defineProperty(file, "size", { value: VIDEO_MAX_BYTES + 1 });
     const read = vi.spyOn(file, "arrayBuffer");
     await a.share(file);
-    expect(a.state.error).toContain("25 MiB");
+    expect(a.state.error).toContain(`${VIDEO_MAX_BYTES / (1024 * 1024)} MiB`);
     expect(read).not.toHaveBeenCalled();
     expect(storage.items.size).toBe(0);
   });
@@ -163,8 +163,10 @@ describe("encrypted video transfer", () => {
 
   it("rejects invalid files and ignores packets from another peer or key epoch", async () => {
     const {a,b,key} = await pair();
-    await a.share(new File(["not a video"],"x.mp4",{type:"video/mp4"}));
+    const invalid = new File(["not a video, even if long enough"], "x.mp4", {type:"video/mp4"});
+    await a.share(invalid);
     expect(a.state.phase).toBe("error");
+    expect(a.state.error).toContain("视频格式无效");
     expect(storage.items.size).toBe(0);
     const encrypted = await encryptText(key, JSON.stringify({kind:"offer",attemptId:crypto.randomUUID(),video:{id:crypto.randomUUID(),name:"x.mp4",size:100,sha256:"a".repeat(43)}}));
     b.receive({type:"video_packet",keyEpoch:1,...encrypted},"stranger");

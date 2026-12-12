@@ -33,7 +33,7 @@ vi.mock("../apps/web/src/video-storage", () => {
 import { readVideoStorageGeneration, reserveVideo } from "../apps/web/src/video-storage";
 import { compressVideo } from "../apps/web/src/video-compression";
 vi.mock("../apps/web/src/video-compression", () => ({ compressVideo: vi.fn(async (file: File) => ({ file, compressed: false })) }));
-import { VideoTransfer, VIDEO_CHUNK_BYTES, VIDEO_EVENT_MAX_AGE_MS, VIDEO_MAX_BYTES } from "../apps/web/src/video-transfer";
+import { VideoTransfer, VIDEO_CHUNK_BYTES } from "../apps/web/src/video-transfer";
 
 function movie(size = VIDEO_CHUNK_BYTES * 3 + 5, name = "secret-film.mp4") {
   const data = new Uint8Array(size);
@@ -67,7 +67,7 @@ describe("encrypted video batches", () => {
     await a.shareBatch([movie(100, "first.mp4"), movie(120, "second.mp4")]);
     await waitFor(() => b.state.phase === "incoming");
     expect(b.state.batch).toEqual({ total: 2, index: 1, names: ["first.mp4", "second.mp4"] });
-    expect(storage.items.size).toBe(2);
+    expect(storage.items.size).toBe(0);
     await b.accept();
     await waitFor(() => a.state.phase === "complete" && b.state.phase === "complete");
     expect(storage.items.size).toBe(4);
@@ -86,19 +86,32 @@ describe("encrypted video batches", () => {
     await waitFor(() => b.state.phase === "incoming");
     b.cancel();
     await waitFor(() => a.state.phase === "error");
-    expect(storage.items.size).toBe(2);
+    expect(vi.mocked(compressVideo)).not.toHaveBeenCalled();
+    expect(storage.items.size).toBe(0);
     expect(storage.reservations.size).toBe(0);
   });
 
-  it("compresses selected files sequentially before the batch offer", async () => {
+  it("starts encoding after consent and delivers the first video before encoding the second", async () => {
     const { a, b } = await pair();
+    let receivedBeforeSecond: string[] = [];
+    vi.mocked(compressVideo).mockImplementationOnce(async file => ({ file, compressed: false }))
+      .mockImplementationOnce(async file => {
+        receivedBeforeSecond = [...storage.items.entries()]
+          .filter(([key]) => key.startsWith("room/b/"))
+          .map(([, item]) => item.video.name);
+        return { file, compressed: false };
+      });
     await a.shareBatch([movie(100, "one.mp4"), movie(120, "two.mp4")], { compress: true });
     await waitFor(() => b.state.phase === "incoming");
-    expect(vi.mocked(compressVideo).mock.calls.map(([file]) => file.name)).toEqual(["one.mp4", "two.mp4"]);
+    expect(vi.mocked(compressVideo)).not.toHaveBeenCalled();
     expect(b.state.batch?.total).toBe(2);
+    await b.accept();
+    await waitFor(() => a.state.phase === "complete" && b.state.phase === "complete");
+    expect(vi.mocked(compressVideo).mock.calls.map(([file]) => file.name)).toEqual(["one.mp4", "two.mp4"]);
+    expect(receivedBeforeSecond).toEqual(["one.mp4"]);
   });
 
-  it("aborts compression and does not start later files after cancellation", async () => {
+  it.each(["sender", "receiver"])("aborts compression if the %s cancels, without starting later files", async side => {
     const { a, b } = await pair();
     let finish!: () => void;
     let signal: AbortSignal | undefined;
@@ -106,17 +119,19 @@ describe("encrypted video batches", () => {
       signal = options?.signal;
       return new Promise(resolve => { finish = () => resolve({ file, compressed: false }); });
     });
-    const sharing = a.shareBatch([movie(100), movie(120)], { compress: true });
+    await a.shareBatch([movie(100), movie(120)], { compress: true });
+    await waitFor(() => b.state.phase === "incoming");
+    await b.accept();
     await waitFor(() => Boolean(signal));
-    a.cancel();
-    expect(signal?.aborted).toBe(true);
+    (side === "sender" ? a : b).cancel();
+    await waitFor(() => signal?.aborted === true);
     finish();
-    await sharing;
+    await waitFor(() => a.state.phase === "error" && b.state.phase === "error");
     expect(vi.mocked(compressVideo)).toHaveBeenCalledOnce();
     expect(a.state.phase).toBe("error");
     expect(a.state.batch).toBeUndefined();
-    expect(b.state.phase).toBe("idle");
     expect(storage.items.size).toBe(0);
+    expect(storage.reservations.size).toBe(0);
   });
 
   it("ignores a stale manifest after a cancelled batch", async () => {
@@ -157,6 +172,7 @@ describe("encrypted video batches", () => {
     await b.accept();
     await waitFor(() => a.state.phase === "error");
     expect(storage.reservations.size).toBe(0);
-    expect(storage.items.size).toBe(2);
+    expect(vi.mocked(compressVideo)).not.toHaveBeenCalled();
+    expect(storage.items.size).toBe(0);
   });
 });

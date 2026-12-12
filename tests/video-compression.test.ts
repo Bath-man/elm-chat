@@ -1,123 +1,136 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { canCompressVideo, compressVideo, compressionDimensions } from "../apps/web/src/video-compression";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { canCompressVideo, compressVideo } from "../apps/web/src/video-compression";
 
+const media = vi.hoisted(() => ({
+  init: vi.fn<typeof import("mediabunny").Conversion.init>(),
+  dispose: vi.fn(),
+  getPrimaryVideoTrack: vi.fn(),
+  buffer: null as ArrayBuffer | null
+}));
+
+vi.mock("mediabunny", () => ({
+  ALL_FORMATS: [],
+  Input: class {
+    getPrimaryVideoTrack = media.getPrimaryVideoTrack;
+    dispose = media.dispose;
+  },
+  BlobSource: class {},
+  BufferTarget: class { get buffer() { return media.buffer; } },
+  Output: class {},
+  Mp4OutputFormat: class {},
+  Conversion: { init: media.init }
+}));
+
+function track(width: number, height: number) {
+  return { getDisplayWidth: async () => width, getDisplayHeight: async () => height };
+}
+
+function fakeConversion(outputBytes: number | null = 20) {
+  const conversion = {
+    isValid: true,
+    onProgress: undefined as ((progress: number) => void) | undefined,
+    cancel: vi.fn(async () => {}),
+    execute: vi.fn(async () => {
+      conversion.onProgress?.(0.5);
+      media.buffer = outputBytes === null ? null : new ArrayBuffer(outputBytes);
+    })
+  };
+  media.init.mockResolvedValue(conversion as unknown as Awaited<ReturnType<typeof media.init>>);
+  return conversion;
+}
+
+const movie = () => new File([new Uint8Array(100)], "movie.mp4", { type: "video/mp4", lastModified: 10 });
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  media.buffer = null;
+  media.getPrimaryVideoTrack.mockResolvedValue(track(1920, 1080));
+  vi.stubGlobal("VideoDecoder", class {});
+  vi.stubGlobal("VideoEncoder", class {});
+});
 afterEach(() => vi.unstubAllGlobals());
 
-describe("optional local video compression", () => {
-  it("keeps the original on unsupported browsers", async () => {
-    vi.stubGlobal("MediaRecorder", undefined);
-    const file = new File([new Uint8Array(100)], "video.mp4");
+describe("WebCodecs video compression", () => {
+  it("reports unsupported browsers instead of silently uploading without compression", async () => {
+    vi.stubGlobal("VideoEncoder", undefined);
     expect(canCompressVideo()).toBe(false);
-    expect(await compressVideo(file)).toEqual({ file, compressed: false });
+    await expect(compressVideo(movie())).rejects.toThrow("不支持高效视频压缩");
+    expect(media.init).not.toHaveBeenCalled();
   });
 
-  it("honors cancellation even before browser capability detection", async () => {
+  it("honors cancellation before checking browser capability", async () => {
     const controller = new AbortController();
     controller.abort();
-    await expect(compressVideo(new File([], "video.mp4"), { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    await expect(compressVideo(movie(), { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(media.init).not.toHaveBeenCalled();
   });
 
-  it("limits landscape and portrait resolution, preserves proportions and never upscales", () => {
-    expect(compressionDimensions(1920, 1080)).toEqual({ width: 1280, height: 720 });
-    expect(compressionDimensions(1080, 1920)).toEqual({ width: 720, height: 1280 });
-    expect(compressionDimensions(320, 240)).toEqual({ width: 320, height: 240 });
+  it.each([
+    [1920, 1080, 1280, 720],
+    [1080, 1920, 720, 1280],
+    [320, 240, 320, 240]
+  ])("encodes %ix%i at %ix%i with hardware preference and explicit bitrates", async (width, height, outWidth, outHeight) => {
+    media.getPrimaryVideoTrack.mockResolvedValue(track(width, height));
+    fakeConversion();
+    const onProgress = vi.fn();
+    const { file, compressed } = await compressVideo(movie(), { onProgress });
+    expect(media.init).toHaveBeenCalledWith(expect.objectContaining({
+      video: {
+        codec: "avc", width: outWidth, height: outHeight, bitrate: 1_500_000,
+        hardwareAcceleration: "prefer-hardware", forceTranscode: true
+      },
+      audio: { codec: "aac", bitrate: 96_000 }
+    }));
+    expect(compressed).toBe(true);
+    expect(file).toMatchObject({ name: "movie.mp4", type: "video/mp4", size: 20, lastModified: 10 });
+    expect(onProgress).toHaveBeenNthCalledWith(1, 0.5);
+    expect(onProgress).toHaveBeenLastCalledWith(1);
+    expect(media.dispose).toHaveBeenCalledOnce();
   });
 
-  function browser({ saving = true, invalid = false, frames = true } = {}) {
-    const audio = { stop: vi.fn() }, videoTrack = { stop: vi.fn() };
-    const added: unknown[] = [];
-    const source = { getAudioTracks: () => [audio], getTracks: () => [audio, videoTrack] };
-    const output = { addTrack: (track: unknown) => added.push(track), getTracks: () => [videoTrack, audio] };
-    class Video {
-      muted = false; playsInline = false; preload = "";
-      duration = 1; currentTime = 0; videoWidth = 1920; videoHeight = 1080;
-      onloadeddata?: () => void; onended?: () => void;
-      frame?: FrameRequestCallback | VideoFrameRequestCallback;
-      set src(_value: string) { queueMicrotask(() => this.onloadeddata?.()); }
-      captureStream() { return source; }
-      requestVideoFrameCallback(callback: VideoFrameRequestCallback) { this.frame = callback; return 1; }
-      cancelVideoFrameCallback = vi.fn();
-      play() {
-        queueMicrotask(() => {
-          if (frames) this.frame?.(0, { mediaTime: 0.95 } as VideoFrameCallbackMetadata);
-          this.onended?.();
-        });
-        return Promise.resolve();
-      }
-      pause = vi.fn(); removeAttribute = vi.fn(); load = vi.fn();
-    }
-    class Canvas {
-      width = 0; height = 0;
-      getContext() { return { drawImage: vi.fn() }; }
-      captureStream() { return output; }
-    }
-    class Recorder {
-      static isTypeSupported = () => true;
-      state = "inactive";
-      ondataavailable?: (event: { data: Blob }) => void;
-      onstop?: () => void;
-      start() { this.state = "recording"; }
-      stop() {
-        this.state = "inactive";
-        const bytes = new Uint8Array(saving ? 20 : 120);
-        if (!invalid) bytes.set([102, 116, 121, 112], 4);
-        this.ondataavailable?.({ data: new Blob([bytes]) });
-        this.onstop?.();
-      }
-    }
-    const instance = new Video();
-    const revoke = vi.fn();
-    vi.stubGlobal("HTMLVideoElement", Video);
-    vi.stubGlobal("HTMLCanvasElement", Canvas);
-    vi.stubGlobal("MediaRecorder", Recorder);
-    vi.stubGlobal("document", { createElement: (tag: string) => tag === "video" ? instance : new Canvas() });
-    vi.stubGlobal("URL", { createObjectURL: () => "blob:test", revokeObjectURL: revoke });
-    return { audio, added, revoke, instance };
-  }
-
-  it("keeps audio, produces a smaller valid MP4 and releases media resources", async () => {
-    const env = browser();
-    const file = new File([new Uint8Array(100)], "movie.mp4");
-    const progress = vi.fn();
-    const result = await compressVideo(file, { onProgress: progress });
-    expect(result.compressed).toBe(true);
-    expect(result.file.size).toBe(20);
-    expect(result.file.type).toBe("video/mp4");
-    expect(env.added).toEqual([env.audio]);
-    expect(env.audio.stop).toHaveBeenCalled();
-    expect(env.revoke).toHaveBeenCalledWith("blob:test");
-    expect(env.instance.pause).toHaveBeenCalled();
-    expect(progress).toHaveBeenLastCalledWith(1);
+  it("keeps a smaller MP4 but uses the converted MP4 for other input formats", async () => {
+    fakeConversion(120);
+    const mp4 = movie();
+    expect(await compressVideo(mp4)).toEqual({ file: mp4, compressed: false });
+    const webm = new File([new Uint8Array(100)], "clip.webm", { type: "video/webm" });
+    expect(await compressVideo(webm)).toMatchObject({
+      compressed: true, file: { name: "clip.mp4", type: "video/mp4", size: 120 }
+    });
   });
 
-  it("keeps the original when encoding would increase file size", async () => {
-    browser({ saving: false });
-    const file = new File([new Uint8Array(100)], "movie.mp4");
-    expect(await compressVideo(file)).toEqual({ file, compressed: false });
+  it("rejects empty output and disposes the media input", async () => {
+    fakeConversion(null);
+    await expect(compressVideo(movie())).rejects.toThrow("没有产生有效文件");
+    expect(media.dispose).toHaveBeenCalledOnce();
   });
 
-  it("rejects invalid MP4 output and releases media resources", async () => {
-    const env = browser({ invalid: true });
-    await expect(compressVideo(new File([new Uint8Array(100)], "movie.mp4"))).rejects.toThrow("无法输出 MP4");
-    expect(env.revoke).toHaveBeenCalled();
-    expect(env.audio.stop).toHaveBeenCalled();
+  it("disposes the input when no video track is available", async () => {
+    media.getPrimaryVideoTrack.mockResolvedValue(null);
+    await expect(compressVideo(movie())).rejects.toThrow("无法识别视频轨道");
+    expect(media.init).not.toHaveBeenCalled();
+    expect(media.dispose).toHaveBeenCalledOnce();
   });
 
-  it("does not return a frozen video when the browser stops presenting frames", async () => {
-    browser({ frames: false });
-    const file = new File([new Uint8Array(100)], "movie.mp4");
-    await expect(compressVideo(file)).rejects.toThrow("保持页面在前台");
-  });
-
-  it("stops encoding and releases resources when cancelled during playback", async () => {
-    const env = browser();
+  it("does not start encoding if cancelled during conversion initialization", async () => {
     const controller = new AbortController();
-    await expect(compressVideo(new File([new Uint8Array(100)], "movie.mp4"), {
+    const conversion = fakeConversion();
+    media.init.mockImplementationOnce(async () => {
+      controller.abort();
+      return conversion as unknown as Awaited<ReturnType<typeof media.init>>;
+    });
+    await expect(compressVideo(movie(), { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(conversion.execute).not.toHaveBeenCalled();
+    expect(media.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("cancels conversion and disposes the input when interrupted during encoding", async () => {
+    const controller = new AbortController();
+    const conversion = fakeConversion();
+    await expect(compressVideo(movie(), {
       signal: controller.signal,
       onProgress: () => controller.abort()
     })).rejects.toMatchObject({ name: "AbortError" });
-    expect(env.revoke).toHaveBeenCalled();
-    expect(env.audio.stop).toHaveBeenCalled();
-    expect(env.instance.pause).toHaveBeenCalled();
+    expect(conversion.cancel).toHaveBeenCalledOnce();
+    expect(media.dispose).toHaveBeenCalledOnce();
   });
 });

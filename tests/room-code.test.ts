@@ -71,7 +71,7 @@ describe('homepage room codes', () => {
 
   it('provides a collapsed accessible homepage entry without changing existing navigation', () => {
     const html = renderToStaticMarkup(createElement(RoomCodeJoin, { saveCreator: () => {} }));
-    expect(html).toContain('用暗号进入');
+    expect(html).toContain('暗号加入');
     expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain('<form');
     expect(html).not.toContain('href=');
