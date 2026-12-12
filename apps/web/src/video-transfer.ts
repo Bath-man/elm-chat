@@ -139,8 +139,11 @@ async function snapshotVideo(file: File, maxBytes = VIDEO_MAX_BYTES): Promise<Ar
   if (buffer.byteLength !== file.size) throw new Error("视频文件已变更，请重新选择后上传。");
   return buffer;
 }
-async function snapshotMp4(file: File, maxBytes = VIDEO_MAX_BYTES): Promise<ArrayBuffer> {
-  const buffer = await snapshotVideo(file, maxBytes);
+function createLocalVideoFile(file: File, buffer: ArrayBuffer) {
+  return new File([buffer], file.name, { type: file.type, lastModified: file.lastModified });
+}
+async function snapshotMp4(file: File): Promise<ArrayBuffer> {
+  const buffer = await snapshotVideo(file);
   checkMp4Header(buffer);
   return buffer;
 }
@@ -601,8 +604,8 @@ export class VideoTransfer {
       // retaining an ArrayBuffer for every selected video.
       for (const file of files) {
         const buffer = await snapshotVideo(file, VIDEO_MAX_COMPRESSION_INPUT_BYTES);
-        if (!this.batchCurrent(batch)) return;
-        batch.files!.push(new File([buffer], file.name, { type: file.type, lastModified: file.lastModified }));
+        if (!this.batchCurrent(batch) || !batch.files) return;
+        batch.files.push(createLocalVideoFile(file, buffer));
       }
       if (!this.batchCurrent(batch) || !await this.checkStorageGeneration(storageGeneration, batch.generation)) return;
       this.armBatch(batch);
@@ -618,10 +621,10 @@ export class VideoTransfer {
     let video = batch.videos[batch.index];
     if (!video.size) {
       const file = batch.files?.[batch.index];
-      if (!file) throw new Error("无法读取待压缩的视频");
+      if (!batch.files || !file) throw new Error("无法读取待压缩的视频");
       this.emit({ phase: "compressing", direction: "sending", name: file.name, progress: 0 });
       // No longer retain raw snapshots for videos already being processed.
-      batch.files![batch.index] = undefined;
+      batch.files[batch.index] = undefined;
       const result = await compressVideo(file, {
         signal: batch.abort.signal,
         onProgress: progress => { if (this.batchCurrent(batch)) this.emit({ phase: "compressing", direction: "sending", name: file.name, progress }); }
@@ -685,7 +688,7 @@ export class VideoTransfer {
       if (generation !== this.generation) return;
       this.preparing!.storageGeneration = storageGeneration;
       if (abort) {
-        const snapshot = new File([buffer], file.name, { type: file.type, lastModified: file.lastModified });
+        const snapshot = createLocalVideoFile(file, buffer);
         const result = await compressVideo(snapshot, {
           signal: abort.signal,
           onProgress: progress => {
@@ -694,7 +697,7 @@ export class VideoTransfer {
         });
         if (generation !== this.generation) return;
         if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 50 MiB，请先裁剪视频再上传");
-        if (result.compressed) buffer = await snapshotMp4(result.file, VIDEO_MAX_BYTES);
+        if (result.compressed) buffer = await snapshotMp4(result.file);
         if (generation !== this.generation) return;
         this.emit({ phase: "preparing", direction: "sending", name: file.name, progress: 0 });
       }

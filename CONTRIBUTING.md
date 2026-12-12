@@ -54,9 +54,11 @@ node scripts/check-memory-restart-browser.mjs
 | `check-composer-motion-browser.mjs` | 发送焦点与新消息动画 | 独立组件测试，无需服务 |
 | `check-room-hooks-browser.mjs` | React Hooks 在挂载与重连时收敛 | 独立组件测试，无需服务 |
 | `check-message-likes-browser.mjs` | 桌面/触控连续点赞、焦点、动画与刷新恢复 | 已启动的本地前端，设置 `TEST_ORIGIN` |
-| `check-chat-videos-browser.mjs` | 双端加密 MP4、后台收片不打断播放、刷新恢复与清理 | 已启动的本地生产构建，设置 `TEST_ORIGIN`；需 FFmpeg（libx264）生成测试片段 |
+| `check-chat-videos-browser.mjs` | 加密视频、后台接收、两端播放同步、列表同步、批量压缩、Android 模拟与本地清理 | 已启动的本地生产构建，设置 `TEST_ORIGIN`；需 FFmpeg（libx264）、ffprobe，及支持 WebCodecs H.264/AAC 的测试浏览器 |
 
 使用已有 Chromium 时，`mobile-smoke.mjs` 设置 `CHROMIUM_PATH`，表中其余脚本设置 `CHROME_PATH`。测试仅使用本地服务，不要把 `TEST_ORIGIN` 指向线上房间。触控模拟不能代替实体手机与系统键盘验收。
+
+手动验证视频同步时，使用两台设备分别加入房间；普通标签页可能共用身份，同一手机上的播放器也可能争用音频焦点。浏览器回归使用独立上下文，并模拟 Android 和浏览器播放限制，不代表 Via 或 Android 真机结果。
 
 其他 `scripts/check-*-browser.mjs` 是专项工具，运行前查看脚本顶部的服务、端口和环境变量约定。
 

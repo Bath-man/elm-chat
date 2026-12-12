@@ -26,6 +26,21 @@ describe('local video interface', () => {
     expect(html.indexOf('视频接收请求')).toBeLessThan(html.indexOf('上传视频'));
     expect(html.indexOf('接收视频')).toBeLessThan(html.indexOf('<dialog'));
   });
+  it('offers one acceptance action for a batch and keeps the picker multi-select', () => {
+    const html = renderToStaticMarkup(createElement(RoomVideos, {
+      ...base,
+      state: {
+        phase: 'incoming', direction: 'receiving', progress: 0,
+        batch: { total: 2, index: 1, names: ['first.mp4', 'second.mp4'] }
+      }
+    }));
+    expect(html).toContain('multiple=""');
+    expect(html).toContain('收到 2 个视频');
+    expect(html).toContain('first.mp4');
+    expect(html).toContain('second.mp4');
+    expect(html.match(/接收全部视频/g)).toHaveLength(1);
+    expect(html).not.toContain('>接收视频<');
+  });
   it('does not expose video controls for rooms where storage is forbidden', () => {
     const html = renderToStaticMarkup(createElement(RoomVideos, { ...base, enabled: false, state: { phase: 'idle', progress: 0 } }));
     expect(html).toBe('');
