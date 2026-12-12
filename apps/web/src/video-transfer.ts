@@ -4,8 +4,8 @@ import { compressVideo } from "./video-compression";
 import { MAX_SAVED_VIDEOS, listVideos, readVideo, readVideoStorageGeneration, releaseVideo, reserveVideo, saveVideo, VideoReservationConflict, type SavedVideo, type VideoScope } from "./video-storage";
 
 export const VIDEO_CHUNK_BYTES = 64 * 1024;
-export const VIDEO_MAX_BYTES = 25 * 1024 * 1024;
-const VIDEO_MAX_COMPRESSION_INPUT_BYTES = 100 * 1024 * 1024;
+export const VIDEO_MAX_BYTES = 50 * 1024 * 1024;
+const VIDEO_MAX_COMPRESSION_INPUT_BYTES = 500 * 1024 * 1024;
 /** App checks signed event timestamps and gives video events a separate expiring replay guard. */
 export const VIDEO_EVENT_MAX_AGE_MS = 120_000;
 const TRANSFER_TIMEOUT_MS = 60_000;
@@ -63,6 +63,7 @@ type BatchTask = {
   direction: "sending" | "receiving";
   names: string[];
   videos: Video[];
+  files?: readonly File[];
   index: number;
   accepted: boolean;
   abort: AbortController;
@@ -124,13 +125,18 @@ function validSyncRequest(value: unknown): value is VideoSyncRequest {
     request.video.name.length > 0 && request.video.name.length <= 512 && Number.isFinite(request.currentTime) &&
     request.currentTime >= 0 && request.currentTime <= 7 * 24 * 60 * 60 && typeof request.paused === "boolean";
 }
-async function snapshotMp4(file: File, maxBytes = VIDEO_MAX_BYTES): Promise<ArrayBuffer> {
+async function snapshotVideo(file: File, maxBytes = VIDEO_MAX_BYTES): Promise<ArrayBuffer> {
   if (!file.name || file.name.length > 512) throw new Error("视频文件名过长");
-  if (file.size < 12 || file.size > maxBytes) throw new Error(`请选择不超过 ${maxBytes / (1024 * 1024)} MiB 的 MP4 视频`);
+  if (file.size < 12 || file.size > maxBytes) throw new Error(`请选择不超过 ${maxBytes / (1024 * 1024)} MiB 的视频`);
+  if (!file.type.startsWith("video/") && !file.name.toLowerCase().endsWith(".mp4")) throw new Error("请选择视频文件");
   let buffer: ArrayBuffer;
   try { buffer = await file.arrayBuffer(); }
   catch { throw new Error("无法读取所选视频，请重新选择；如果文件在云盘或相册中，请先下载到本机再上传。"); }
   if (buffer.byteLength !== file.size) throw new Error("视频文件已变更，请重新选择后上传。");
+  return buffer;
+}
+async function snapshotMp4(file: File, maxBytes = VIDEO_MAX_BYTES): Promise<ArrayBuffer> {
+  const buffer = await snapshotVideo(file, maxBytes);
   checkMp4Header(buffer);
   return buffer;
 }
@@ -138,7 +144,7 @@ function checkMp4Header(buffer: ArrayBuffer) {
   if (String.fromCharCode(...new Uint8Array(buffer, 4, 4)) !== "ftyp") throw new Error("视频格式无效，请选择 MP4 文件");
 }
 async function checkMp4(blob: Blob) {
-  if (blob.size < 12 || blob.size > VIDEO_MAX_BYTES) throw new Error("请选择不超过 25 MiB 的 MP4 视频");
+  if (blob.size < 12 || blob.size > VIDEO_MAX_BYTES) throw new Error("视频压缩后仍超过 50 MiB，请重新选择或裁剪视频");
   checkMp4Header(await blob.slice(0, 12).arrayBuffer());
 }
 
@@ -545,15 +551,16 @@ export class VideoTransfer {
     }
   }
 
-  /** Sequential local encoding bounds memory; one encrypted manifest requests consent for the whole batch. */
+  /** Offer one manifest, then encode and transfer each item before encoding the next. */
   async shareBatch(files: readonly File[], { compress = false } = {}): Promise<void> {
     if (files.length === 1) return this.share(files[0], { compress });
     if (this.busy()) throw new Error("请先完成当前视频操作");
     if (files.length < 2 || files.length > MAX_SAVED_VIDEOS) throw new Error("每次请选择 2–8 个视频");
     const context = this.options.context();
     if (!context) throw new Error("请等待对方上线并建立加密连接");
+    const videos = files.map(file => ({ id: generateMessageId(), name: file.name, size: 0, sha256: "" }));
     const batch: BatchTask = { attemptId: generateMessageId(), context: { ...context }, generation: this.generation,
-      direction: "sending", names: files.map(file => file.name), videos: [], index: 0, accepted: false, abort: new AbortController() };
+      direction: "sending", names: files.map(file => file.name), videos, files, index: 0, accepted: false, abort: new AbortController() };
     this.batch = batch;
     this.emit({ phase: "preparing", direction: "sending", name: files[0].name, progress: 0 });
     try {
@@ -563,33 +570,9 @@ export class VideoTransfer {
       const existing = await listVideos(this.options.scope);
       if (!this.batchCurrent(batch)) return;
       if (existing.length + files.length > MAX_SAVED_VIDEOS) throw new Error("本房间最多保存 8 个视频，请减少选择或先移除本机视频");
-      for (let index = 0; index < files.length; index++) {
-        if (!this.batchCurrent(batch)) return;
-        batch.index = index;
-        const file = files[index];
-        this.emit({ phase: compress ? "compressing" : "preparing", direction: "sending", name: file.name, progress: 0 });
-        let buffer = await snapshotMp4(file, compress ? VIDEO_MAX_COMPRESSION_INPUT_BYTES : VIDEO_MAX_BYTES);
-        if (!this.batchCurrent(batch)) return;
-        if (compress) {
-          const snapshot = new File([buffer], file.name, { type: "video/mp4", lastModified: file.lastModified });
-          const result = await compressVideo(snapshot, { signal: batch.abort.signal, onProgress: progress => {
-            if (this.batchCurrent(batch)) this.emit({ phase: "compressing", direction: "sending", name: file.name, progress });
-          } });
-          if (!this.batchCurrent(batch)) return;
-          if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 25 MiB，请先裁剪视频再上传");
-          if (result.compressed) buffer = await snapshotMp4(result.file);
-        }
-        if (!this.batchCurrent(batch)) return;
-        const blob = new Blob([buffer], { type: "video/mp4" });
-        const video = { id: generateMessageId(), name: file.name, size: blob.size, sha256: await sha256Base64Url(new Uint8Array(buffer)) };
-        if (!this.batchCurrent(batch)) return;
-        batch.videos.push(video);
-        await reserveVideo(this.options.scope, video.id, batch.attemptId, storageGeneration);
-        if (!this.batchCurrent(batch)) { await releaseVideo(this.options.scope, video.id, batch.attemptId); return; }
-        await saveVideo(this.options.scope, video, blob, batch.attemptId);
-      }
+      for (const video of batch.videos) await reserveVideo(this.options.scope, video.id, batch.attemptId, storageGeneration);
+      if (!this.batchCurrent(batch)) return;
       if (!this.batchCurrent(batch) || !await this.checkStorageGeneration(storageGeneration, batch.generation)) return;
-      batch.index = 0;
       this.armBatch(batch);
       this.emit({ phase: "offered", direction: "sending", name: files[0].name, progress: 0 });
       await this.sendBatch(batch, { kind: "batch_offer", attemptId: batch.attemptId, videos: batch.videos });
@@ -600,7 +583,27 @@ export class VideoTransfer {
 
   private async sendBatchVideo(batch: BatchTask) {
     if (!this.batchCurrent(batch) || batch.storageGeneration === undefined) return;
-    const video = batch.videos[batch.index];
+    let video = batch.videos[batch.index];
+    if (!video.size) {
+      const file = batch.files?.[batch.index];
+      if (!file) throw new Error("无法读取待压缩的视频");
+      this.emit({ phase: "compressing", direction: "sending", name: file.name, progress: 0 });
+      let buffer = await snapshotVideo(file, VIDEO_MAX_COMPRESSION_INPUT_BYTES);
+      if (!this.batchCurrent(batch)) return;
+      const result = await compressVideo(new File([buffer], file.name, { type: "video/mp4", lastModified: file.lastModified }), {
+        signal: batch.abort.signal,
+        onProgress: progress => { if (this.batchCurrent(batch)) this.emit({ phase: "compressing", direction: "sending", name: file.name, progress }); }
+      });
+      if (!this.batchCurrent(batch)) return;
+      if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 50 MiB，请先裁剪视频再上传");
+      if (result.compressed) buffer = await snapshotMp4(result.file, VIDEO_MAX_BYTES);
+      else checkMp4Header(buffer);
+      const blob = new Blob([buffer], { type: "video/mp4" });
+      video = { id: video.id, name: video.name, size: blob.size, sha256: await sha256Base64Url(new Uint8Array(buffer)) };
+      if (!this.batchCurrent(batch)) return;
+      batch.videos[batch.index] = video;
+      await saveVideo(this.options.scope, video, blob, batch.attemptId);
+    }
     const blob = await readVideo(this.options.scope, video.id);
     if (!this.batchCurrent(batch)) return;
     if (!blob) throw new Error("待发送的视频已从本机移除");
@@ -644,7 +647,7 @@ export class VideoTransfer {
       // Read the picker-backed file immediately, once. Saving or later slicing the
       // original File can lose access after picker reset, cloud eviction or edits.
       let [buffer, storageGeneration] = await Promise.all([
-        snapshotMp4(file, compress ? VIDEO_MAX_COMPRESSION_INPUT_BYTES : VIDEO_MAX_BYTES),
+        snapshotVideo(file, compress ? VIDEO_MAX_COMPRESSION_INPUT_BYTES : VIDEO_MAX_BYTES),
         this.captureStorageGeneration(generation)
       ]);
       if (storageGeneration === undefined) return;
@@ -659,8 +662,9 @@ export class VideoTransfer {
           }
         });
         if (generation !== this.generation) return;
-        if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 25 MiB，请先裁剪视频再上传");
-        if (result.compressed) buffer = await snapshotMp4(result.file);
+        if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 50 MiB，请先裁剪视频再上传");
+        if (result.compressed) buffer = await snapshotMp4(result.file, VIDEO_MAX_BYTES);
+        else checkMp4Header(buffer);
         if (generation !== this.generation) return;
         this.emit({ phase: "preparing", direction: "sending", name: file.name, progress: 0 });
       }
@@ -750,7 +754,8 @@ export class VideoTransfer {
   private async handleBatch(body: Body, context: Context): Promise<boolean> {
     if (body.kind === "batch_offer") {
       if (!Array.isArray(body.videos) || body.videos.length < 2 || body.videos.length > MAX_SAVED_VIDEOS ||
-        !body.videos.every(validVideo) || new Set(body.videos.map(video => video.id)).size !== body.videos.length) {
+        !body.videos.every(video => typeof video.id === "string" && typeof video.name === "string" && video.name.length > 0) ||
+        new Set(body.videos.map(video => video.id)).size !== body.videos.length) {
         throw new Error("批量视频列表无效");
       }
       if ((this.seen.get(body.attemptId) ?? 0) > Date.now() || this.batch?.attemptId === body.attemptId) return true;
@@ -825,7 +830,7 @@ export class VideoTransfer {
       const expectedBatchVideo = batch?.videos[batch.index];
       const batchMatch = batch && this.batchCurrent(batch) && batch.direction === "receiving" && batch.accepted && !this.task &&
         body.batchAttemptId === batch.attemptId && body.video.id === expectedBatchVideo?.id &&
-        body.video.sha256 === expectedBatchVideo.sha256 && body.video.size === expectedBatchVideo.size;
+        body.video.name === expectedBatchVideo.name;
       const syncMatch = sync && this.syncCurrent(sync) && sync.direction === "receiving" &&
         this.state.sync?.phase === "waiting-video" && !this.task && body.syncAttemptId === sync.attemptId &&
         sync.request.kind === "playback" && body.video.id === sync.request.video.id && body.video.sha256 === sync.request.video.sha256;

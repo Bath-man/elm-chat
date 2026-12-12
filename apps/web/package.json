@@ -6,6 +6,7 @@
   "dependencies": {
     "@elm-chat/crypto": "*",
     "@elm-chat/shared": "*",
+    "mediabunny": "^1.66.7",
     "react": "19.2.5",
     "react-dom": "19.2.5"
   },

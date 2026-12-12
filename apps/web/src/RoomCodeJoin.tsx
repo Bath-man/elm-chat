@@ -61,29 +61,29 @@ export function RoomCodeJoin({ saveCreator }: { saveCreator: (roomId: string, to
     } finally { setBusy(false); }
   }
 
-  return <section className="room-code-entry" aria-label="暗号入房">
-    <button type="button" className="room-code-trigger" aria-expanded={open} aria-controls="room-code-panel" onClick={() => setOpen(!open)}>用暗号进入</button>
+  return <section className={`room-code-entry${open ? ' is-open' : ''}`} aria-label="暗号入房">
+    <button type="button" className="room-code-trigger" aria-expanded={open} aria-controls="room-code-panel" onClick={() => setOpen(!open)}><svg className="action-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="7" r="4"/><path d="m10 10 7 7m-3-3 2-2m-5-1 2-2"/></svg>暗号加入</button>
     {open && <div id="room-code-panel" className="room-code-panel">
-      <h2>输入同一个暗号，进入同一房间</h2>
-      <p>双方在不同浏览器或设备，于首次生成链接后 {ROOM_CODE_TTL_MS / 60_000} 分钟内输入同一暗号，获取各自链接。每个房间仅限两人。</p>
+      <h2>用同一暗号加入</h2>
+      <p>双方输入相同暗号，在 {ROOM_CODE_TTL_MS / 60_000} 分钟内配对。</p>
       <form onSubmit={event => void submit(event)}>
-        <label htmlFor="room-code-input">共同暗号</label>
+        <label htmlFor="room-code-input">暗号</label>
         <input id="room-code-input" value={code} disabled={busy} onChange={event => changeCode(event.target.value)} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} aria-describedby="room-code-help" required />
-        <p id="room-code-help">暗号长度须为 12–128，每个汉字按 2 个字符计。区分大小写，忽略首尾空格。建议生成随机暗号，避免使用常用短语、个人信息或其他账户的密码。</p>
+        <p id="room-code-help">12–128 个字符 · 汉字按 2 个计 · 区分大小写</p>
         <div className="room-code-actions">
-          <button type="button" disabled={busy} onClick={() => changeCode(generateRoomCode())}>生成随机暗号</button>
-          <button type="submit" className="primary-button" disabled={busy}>{busy ? '正在安全生成链接…' : '获取房间链接'}</button>
+          <button type="button" disabled={busy} onClick={() => changeCode(generateRoomCode())}>随机生成</button>
+          <button type="submit" className="primary-button" disabled={busy}>{busy ? '正在生成…' : '加入房间'}</button>
         </div>
       </form>
       {error && <p className="error-text" role="alert">{error}</p>}
       {result && <div className="room-code-result" role="status">
-        <p>链接已就绪。双方的链接可能不同，但会进入同一个房间。请使用各自的链接，不要转发。</p>
-        <label htmlFor="room-code-link">你的房间链接</label>
+        <p>配对成功。请使用自己的链接，不要转发。</p>
+        <label htmlFor="room-code-link">房间链接</label>
         <input id="room-code-link" value={result.url} readOnly onFocus={event => event.currentTarget.select()} />
         <a className="primary-button room-code-enter" href={result.url}>进入聊天房间</a>
-        <p>暗号配对截止：{new Date(result.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}。此链接包含访问凭据，请勿公开。</p>
+        <p>链接有效至 {new Date(result.expiresAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} · 请勿公开</p>
       </div>}
-      <p>暗号原文和聊天密钥不会发送给服务器；弱暗号仍可能被猜中。服务重启会使配对及房间失效；过期后请约定新暗号。</p>
+      <p>暗号和聊天密钥不会发送给服务器。请勿使用常见短语或个人信息。</p>
     </div>}
   </section>;
 }

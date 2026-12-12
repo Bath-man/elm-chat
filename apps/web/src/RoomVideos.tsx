@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { MAX_SAVED_VIDEOS, listVideos, readVideo, removeSyncedVideos, removeVideo, subscribeToVideoStorage, type SavedVideo, type VideoScope } from './video-storage';
 import type { VideoPlaybackSnapshot, VideoSyncRequest, VideoTransfer, VideoTransferState } from './video-transfer';
-import { canCompressVideo } from './video-compression';
 import './video.css';
 
 /** Some browsers require a second gesture after asynchronous IndexedDB loading. */
@@ -29,17 +28,39 @@ function VideoCover({ scope, id }: { scope: VideoScope; id: string }) {
   useEffect(() => {
     let active = true;
     let source: string | undefined;
+    let videoSource: string | undefined;
     void readVideo(scope, id).then(blob => {
-      if (active && blob) setUrl(source = URL.createObjectURL(blob));
+      if (!active || !blob) return;
+      const video = document.createElement('video');
+      const videoUrl = videoSource = URL.createObjectURL(blob);
+      video.muted = true;
+      video.preload = 'auto';
+      video.onloadeddata = () => {
+        if (!active || !video.videoWidth || !video.videoHeight) return;
+        const canvas = document.createElement('canvas');
+        const scale = Math.min(1, 480 / video.videoWidth);
+        canvas.width = Math.round(video.videoWidth * scale);
+        canvas.height = Math.round(video.videoHeight * scale);
+        const context = canvas.getContext('2d');
+        if (!context) return;
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(image => {
+          if (active && image) setUrl(source = URL.createObjectURL(image));
+        }, 'image/jpeg', 0.82);
+      };
+      video.src = videoUrl;
+      video.load();
+      video.addEventListener('loadeddata', () => URL.revokeObjectURL(videoUrl), { once: true });
     }).catch(() => { /* Keep the placeholder for unreadable videos. */ });
     return () => {
       active = false;
       if (source) URL.revokeObjectURL(source);
+      if (videoSource) URL.revokeObjectURL(videoSource);
     };
   }, [scope.roomId, scope.sessionId, id]);
   return <span className="video-cover" aria-hidden="true">
-    <span>▶</span>
-    {url && <video src={url} preload="auto" muted playsInline onLoadedData={event => { event.currentTarget.hidden = false; }} hidden />}
+    {!url && <span>▶</span>}
+    {url && <img src={url} alt="" />}
   </span>;
 }
 
@@ -63,7 +84,6 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   const [removing, setRemoving] = useState<string>();
   const [removalPreview, setRemovalPreview] = useState<{ request: VideoSyncRequest; videos: SavedVideo[] }>();
   const input = useRef<HTMLInputElement>(null);
-  const compressUpload = useRef(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const player = useRef<HTMLVideoElement>(null);
   const syncMenu = useRef<HTMLDivElement>(null);
@@ -311,19 +331,14 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
       <div className="video-toolbar-controls">
         <button type="button" aria-label="本房间视频" aria-haspopup="dialog" aria-controls="room-video-list" onClick={openList}>本房间视频 <span aria-hidden="true">{videos.length}/{MAX_SAVED_VIDEOS}</span></button>
         <button type="button" disabled={uploadDisabled}
-          title={videos.length >= MAX_SAVED_VIDEOS ? '视频已满，请先移除一个本机视频' : !canShare ? '对方在线后可上传' : undefined}
-          onClick={() => { compressUpload.current = false; input.current?.click(); }}>上传视频</button>
-        {canCompressVideo() && <button type="button" disabled={uploadDisabled}
-          title="在本机降低画质，压缩时间约为视频时长。原文件最大 100 MiB，压缩后最大 25 MiB。"
-          onClick={() => { compressUpload.current = true; input.current?.click(); }}>压缩上传</button>}
-        <input type="file" accept="video/mp4,.mp4" multiple aria-label="选择视频" hidden ref={input} disabled={uploadDisabled} onChange={event => {
+          title="视频会先在本机压缩，再加密传输。单个原视频最大 500 MiB。"
+          onClick={() => { input.current?.click(); }}>上传视频</button>
+        <input type="file" accept="video/*,.mp4" multiple aria-label="选择视频" hidden ref={input} disabled={uploadDisabled} onChange={event => {
           const picker = event.currentTarget;
           const files = Array.from(picker.files ?? []);
-          const compress = compressUpload.current;
-          compressUpload.current = false;
           picker.value = '';
-          if (files.length > 1) void run(() => transfer.shareBatch(files, { compress }));
-          else if (files.length === 1) void run(() => transfer.share(files[0], { compress }));
+          if (files.length > 1) void run(() => transfer.shareBatch(files, { compress: true }));
+          else if (files.length === 1) void run(() => transfer.share(files[0], { compress: true }));
         }} />
         <div className="video-sync-control" ref={syncMenu}>
           <button type="button" ref={syncButton} aria-expanded={syncOpen} aria-controls="video-sync-options"

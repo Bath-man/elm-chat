@@ -41,8 +41,8 @@
 .video-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 0; border-top: 1px solid #ddd; }
 :root[data-theme=dark] .video-list li { border-color: #444; }
 .video-item-name { flex: 1; min-width: 80px; font-size: 13px; overflow-wrap: anywhere; }
-.video-cover { position: relative; display: grid; place-items: center; flex: 0 0 64px; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 4px; background: #282b29; color: #fff; font-size: 12px; }
-.video-cover video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.video-cover { position: relative; display: grid; place-items: center; flex: 0 0 128px; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 6px; background: #282b29; color: #fff; font-size: 12px; }
+.video-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .video-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .video-actions button[aria-pressed=true] { border-color: currentColor; font-weight: 650; }
 .video-delete-confirm { flex-basis: 100%; padding: 8px; margin-top: 4px; border: 1px solid #b98535; border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }

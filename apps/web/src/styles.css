@@ -21,6 +21,43 @@
 [data-theme="dark"] .interaction-preview{border-color:#555}
 [data-theme="dark"] .interaction-options input{accent-color:#ddd}
 
+/* Compact visual landing page. */
+.landing-shell{min-height:100dvh;max-width:480px;margin:auto;padding:calc(18px + env(safe-area-inset-top)) 24px calc(18px + env(safe-area-inset-bottom));gap:18px;justify-content:center;align-items:stretch}
+.landing-heading{margin-bottom:4px}
+.landing-brand{display:inline-flex;align-items:center;gap:8px;text-decoration:none;font-size:15px;font-weight:650;letter-spacing:-.02em}
+.brand-mark{display:grid;place-items:center;width:28px;height:28px;border-radius:10px;background:#e7eee8;color:#486353;font-size:19px;font-weight:700}
+.landing-hero{display:flex;flex-direction:column;align-items:center;gap:16px;text-align:center}
+.landing-shell .landing-hero h1{font-size:29px;line-height:1.2;letter-spacing:-.045em}
+.landing-illustration{width:192px;height:90px;overflow:visible}
+.illustration-link{stroke:#cbd9cd;stroke-width:3;stroke-dasharray:4 6;stroke-linecap:round}
+.illustration-node{fill:#f2f6f2;stroke:#dce7dd;stroke-width:1.5}
+.illustration-person{fill:none;stroke:#67816f;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.illustration-lock{fill:#e1eee3;stroke:#7d9b83;stroke-width:1.5}
+.illustration-lock-line{fill:none;stroke:#58745f;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}
+.landing-actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;width:100%;margin-top:2px}
+.landing-create,.landing-actions .room-code-trigger{display:flex;align-items:center;justify-content:center;gap:8px;min-height:52px;width:100%;margin:0;border-radius:15px;font-size:14px;font-weight:600}
+.landing-actions .room-code-trigger{border-color:#e1e6e1;background:#fff;color:#344239}
+.action-icon{font-size:20px;font-weight:400;line-height:1}
+.landing-actions .action-icon{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.landing-actions .room-code-entry.is-open{grid-column:1/-1}
+.landing-badges{display:flex;justify-content:center;flex-wrap:wrap;gap:8px 16px;color:#738078;font-size:11px}
+.landing-badges span{display:inline-flex;align-items:center;gap:5px}
+.landing-badges svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.landing-shell>.video-storage-settings{margin-top:8px}
+.landing-shell .source-link{align-self:center}
+.room-code-panel{padding:14px;gap:12px;border-color:#e7ebe7;border-radius:15px;background:#fff}
+.room-code-panel h2{font-size:16px}
+.room-code-panel #room-code-help{font-size:11px;color:#8a928b}
+.room-code-panel>p:last-child{font-size:11px}
+[data-theme="dark"] .brand-mark{background:#27352b;color:#c8dfce}
+[data-theme="dark"] .landing-actions .room-code-trigger,[data-theme="dark"] .room-code-panel{background:#171b18;color:#ededed;border-color:#39423b}
+[data-theme="dark"] .illustration-link{stroke:#425747}
+[data-theme="dark"] .illustration-node{fill:#202a22;stroke:#3a4c3e}
+[data-theme="dark"] .illustration-person{stroke:#a5c2ab}
+[data-theme="dark"] .illustration-lock{fill:#304333;stroke:#78947e}
+[data-theme="dark"] .illustration-lock-line{stroke:#c6ddcb}
+@media(max-height:650px){.landing-shell{justify-content:flex-start;gap:12px}.landing-hero{gap:10px}.landing-illustration{width:148px;height:68px}.landing-shell .landing-hero h1{font-size:25px}}
+
 /* V1.1 — quiet, mobile-first bubbles; all shared state stays in the encrypted log. */
 .room-shell { background: #fdfdfc; }
 .room-header { background: #fff; gap: 8px; }

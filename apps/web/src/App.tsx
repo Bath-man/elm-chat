@@ -833,20 +833,35 @@ function LandingPage() {
     }
   }
   return <main className="landing-shell">
-    <div className="landing-heading"><p className="eyebrow">elm · 匿名聊天</p><ThemeToggle /></div>
-    <h1>只与你，聊一会。</h1>
-    <p>无需注册。你们可以分享邀请链接，也可以用同一个暗号进房。</p>
-    <button className="primary-button" disabled={creating} onClick={handleCreate}>
-      {creating ? "正在创建…" : "创建聊天房间"}
-    </button>
-    {error && <p className="error-text" role="alert">{error}</p>}
-    <RoomCodeJoin saveCreator={(roomId, token) => {
+    <div className="landing-heading"><a className="landing-brand" href="/" aria-label="elm.chat 首页"><span className="brand-mark" aria-hidden="true">e</span><span>elm.chat</span></a><ThemeToggle /></div>
+    <section className="landing-hero" aria-labelledby="landing-title">
+      <svg className="landing-illustration" viewBox="0 0 240 112" role="img" aria-label="两个人通过加密房间连接">
+        <path className="illustration-link" d="M62 55h116" />
+        <circle className="illustration-node" cx="48" cy="55" r="27" />
+        <circle className="illustration-node" cx="192" cy="55" r="27" />
+        <path className="illustration-person" d="M41 51a7 7 0 1 1 14 0 7 7 0 0 1-14 0Zm-5 17c1-7 5-10 12-10s11 3 12 10" />
+        <path className="illustration-person" d="M185 51a7 7 0 1 1 14 0 7 7 0 0 1-14 0Zm-5 17c1-7 5-10 12-10s11 3 12 10" />
+        <rect className="illustration-lock" x="103" y="35" width="34" height="39" rx="10" />
+        <path className="illustration-lock-line" d="M111 35v-6a9 9 0 0 1 18 0v6m-9 14v8" />
+      </svg>
+      <h1 id="landing-title">只与你，聊一会。</h1>
+      <div className="landing-actions">
+        <button className="primary-button landing-create" disabled={creating} onClick={handleCreate}>
+          <span className="action-icon" aria-hidden="true">＋</span>{creating ? "正在创建…" : "创建房间"}
+        </button>
+        <RoomCodeJoin saveCreator={(roomId, token) => {
       // A host link has no invitation: its local creator capability must survive navigation.
       window.localStorage.setItem(creatorTokenKey(roomId), token);
       if (window.localStorage.getItem(creatorTokenKey(roomId)) !== token) throw new Error("无法保存房主身份");
-    }} />
-    <p className="privacy-note">端到端加密 · 仅限两人 · 记录仅保存在本机<br />
-      请勿在公用设备上使用；清理浏览器数据会删除本地记录。</p>
+        }} />
+      </div>
+      {error && <p className="error-text" role="alert">{error}</p>}
+      <div className="landing-badges" aria-label="服务特点">
+        <span><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="8" width="12" height="9" rx="2"/><path d="M6.5 8V6a3.5 3.5 0 0 1 7 0v2"/></svg>端到端加密</span>
+        <span><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="7" r="3"/><circle cx="14" cy="8" r="2.5"/><path d="M2.5 17c.3-3 1.8-4.5 4.5-4.5s4.2 1.5 4.5 4.5m.5-4c2.8-.6 4.7.8 5 4"/></svg>仅限两人</span>
+        <span><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="13" rx="2"/><path d="M6 2.5v3m8-3v3M3 8h14"/></svg>本机记录</span>
+      </div>
+    </section>
     <VideoStorageSettings />
     <a className="source-link" href="/source.zip">项目源代码 · AGPL-3.0</a>
   </main>;
