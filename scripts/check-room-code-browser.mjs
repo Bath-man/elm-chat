@@ -46,8 +46,15 @@ try {
   const third = await setup(await browser.newContext());
 
   await button(alice, "生成随机暗号").click();
-  const code = await input(alice).inputValue();
-  assert.match(code, /^[A-Za-z0-9_-]{22}$/);
+  assert.match(await input(alice).inputValue(), /^[A-Za-z0-9_-]{22}$/);
+  await input(alice).fill("雾灯松影潮");
+  await button(alice, "获取房间链接").click();
+  const tooShort = alice.getByRole("alert");
+  await tooShort.waitFor();
+  assert.match(await tooShort.textContent(), /每个汉字按 2 个字符计/);
+  assert.equal(requests.length, 0);
+  const code = "雾灯松影潮𠮷";
+  await input(alice).fill(code);
   const host = await requestLink(alice);
   assert.equal(host.search, "");
 
@@ -94,7 +101,7 @@ try {
   await Promise.all([online(alice), online(bob)]);
   await bob.getByText(message, { exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log("Room code browser test passed: same room, separate credentials, third browser denied, chat and reload.");
+  console.log("Room code browser test passed: Han-character lengths, same room, separate credentials, third browser denied, chat and reload.");
 } finally {
   await browser.close();
 }

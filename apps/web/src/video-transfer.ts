@@ -1,21 +1,32 @@
 import { base64UrlToBytes, bytesToBase64Url, decryptText, encryptText, generateMessageId, sha256Base64Url } from "@elm-chat/crypto";
 import { type PeerVideoPacket } from "@elm-chat/shared";
-import { readVideoStorageGeneration, releaseVideo, reserveVideo, saveVideo, VideoReservationConflict, type SavedVideo, type VideoScope } from "./video-storage";
+import { compressVideo } from "./video-compression";
+import { MAX_SAVED_VIDEOS, listVideos, readVideo, readVideoStorageGeneration, releaseVideo, reserveVideo, saveVideo, VideoReservationConflict, type SavedVideo, type VideoScope } from "./video-storage";
 
 export const VIDEO_CHUNK_BYTES = 64 * 1024;
 export const VIDEO_MAX_BYTES = 25 * 1024 * 1024;
+const VIDEO_MAX_COMPRESSION_INPUT_BYTES = 100 * 1024 * 1024;
 /** App checks signed event timestamps and gives video events a separate expiring replay guard. */
 export const VIDEO_EVENT_MAX_AGE_MS = 120_000;
 const TRANSFER_TIMEOUT_MS = 60_000;
 const MAX_PACKET_CHARS = 128 * 1024;
 const MAX_QUEUED_PACKETS = 8;
 
+export type VideoSyncRequest =
+  | { kind: "playback"; video: { id: string; name: string; sha256: string }; currentTime: number; paused: boolean }
+  | { kind: "list"; videos: { id: string; sha256: string }[] };
+export type VideoSyncState = {
+  phase: "offered" | "incoming" | "applying" | "waiting-video" | "complete" | "error";
+  request: VideoSyncRequest;
+  error?: string;
+};
 export type VideoTransferState = {
-  phase: "idle" | "preparing" | "offered" | "incoming" | "transferring" | "complete" | "error";
+  phase: "idle" | "compressing" | "preparing" | "offered" | "incoming" | "transferring" | "complete" | "error";
   direction?: "sending" | "receiving";
   name?: string;
   progress: number;
   error?: string;
+  sync?: VideoSyncState;
 };
 type Video = Omit<SavedVideo, "savedAt">;
 type Context = { peerId: string; key: CryptoKey; keyEpoch: number };
@@ -37,6 +48,17 @@ type Task = {
   generation: number;
   storageGeneration: number;
   reservationOwner: string;
+  sync?: SyncTask;
+};
+type ApplySync = (request: VideoSyncRequest, current: () => boolean) => Promise<void | "missing">;
+type SyncTask = {
+  attemptId: string;
+  request: VideoSyncRequest;
+  context: Context;
+  generation: number;
+  direction: "sending" | "receiving";
+  apply?: ApplySync;
+  resending?: boolean;
 };
 type Body = {
   kind: string;
@@ -47,6 +69,8 @@ type Body = {
   next?: number;
   data?: string;
   reason?: string;
+  request?: VideoSyncRequest;
+  syncAttemptId?: string;
 };
 
 function message(cause: unknown): string {
@@ -62,9 +86,19 @@ function validVideo(value: unknown): value is Video {
     Number.isSafeInteger(video.size) && video.size >= 12 && video.size <= VIDEO_MAX_BYTES &&
     typeof video.sha256 === "string" && /^[A-Za-z0-9_-]{43}$/.test(video.sha256);
 }
-async function snapshotMp4(file: File): Promise<ArrayBuffer> {
+function validSyncRequest(value: unknown): value is VideoSyncRequest {
+  if (!value || typeof value !== "object") return false;
+  const request = value as VideoSyncRequest;
+  const identity = (video: { id: string; sha256: string }) => video && validId(video.id) &&
+    typeof video.sha256 === "string" && /^[A-Za-z0-9_-]{43}$/.test(video.sha256);
+  if (request.kind === "list") return Array.isArray(request.videos) && request.videos.length <= MAX_SAVED_VIDEOS && request.videos.every(identity);
+  return request.kind === "playback" && identity(request.video) && typeof request.video.name === "string" &&
+    request.video.name.length > 0 && request.video.name.length <= 512 && Number.isFinite(request.currentTime) &&
+    request.currentTime >= 0 && request.currentTime <= 7 * 24 * 60 * 60 && typeof request.paused === "boolean";
+}
+async function snapshotMp4(file: File, maxBytes = VIDEO_MAX_BYTES): Promise<ArrayBuffer> {
   if (!file.name || file.name.length > 512) throw new Error("视频文件名过长");
-  if (file.size < 12 || file.size > VIDEO_MAX_BYTES) throw new Error("请选择不超过 25 MiB 的 MP4 视频");
+  if (file.size < 12 || file.size > maxBytes) throw new Error(`请选择不超过 ${maxBytes / (1024 * 1024)} MiB 的 MP4 视频`);
   let buffer: ArrayBuffer;
   try { buffer = await file.arrayBuffer(); }
   catch { throw new Error("无法读取所选视频，请重新选择；如果文件在云盘或相册中，请先下载到本机再上传。"); }
@@ -87,19 +121,145 @@ async function checkMp4(blob: Blob) {
 export class VideoTransfer {
   state: VideoTransferState = { phase: "idle", progress: 0 };
   private task: Task | null = null;
+  private syncTask: SyncTask | null = null;
+  private syncTimer: ReturnType<typeof setTimeout> | undefined;
   private generation = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private queue: Promise<void> = Promise.resolve();
   private queued = 0;
   private seen = new Map<string, number>();
-  private preparing: { id: string; attemptId: string; storageGeneration?: number } | null = null;
+  private preparing: { id: string; attemptId: string; storageGeneration?: number; abort?: AbortController } | null = null;
   private observedStorageGeneration = -1;
 
   constructor(private options: Options) {}
 
   private emit(state: VideoTransferState) {
-    this.state = state;
-    this.options.onState(state);
+    this.state = { ...state, sync: state.sync ?? this.state.sync };
+    this.options.onState(this.state);
+  }
+
+  private syncCurrent(task: SyncTask) {
+    const live = this.options.context();
+    return this.syncTask === task && task.generation === this.generation && live?.key === task.context.key &&
+      live.peerId === task.context.peerId && live.keyEpoch === task.context.keyEpoch;
+  }
+
+  private emitSync(sync: VideoSyncState | undefined) {
+    this.state = { ...this.state, sync };
+    this.options.onState(this.state);
+  }
+
+  private finishSync(task: SyncTask, error?: string) {
+    if (this.syncTask !== task) return;
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = undefined;
+    this.syncTask = null;
+    this.remember(task.attemptId);
+    this.emitSync({ phase: error ? "error" : "complete", request: task.request, error });
+  }
+
+  private async sendSync(task: SyncTask, kind: string, reason?: string) {
+    if (!this.syncCurrent(task)) throw new Error("连接已变更，请重新同步");
+    const encrypted = await encryptText(task.context.key, JSON.stringify({ kind, attemptId: task.attemptId,
+      ...(kind === "sync_offer" ? { request: task.request } : {}), ...(reason ? { reason } : {}) }));
+    if (!this.syncCurrent(task)) throw new Error("连接已变更，请重新同步");
+    const delivered = await this.options.send({ type: "video_packet", keyEpoch: task.context.keyEpoch, ...encrypted },
+      task.context.peerId, () => this.syncCurrent(task));
+    if (!delivered) throw new Error("对方已离线，请稍后重新同步");
+  }
+
+  private startSync(task: SyncTask) {
+    this.syncTask = task;
+    this.emitSync({ phase: task.direction === "sending" ? "offered" : "incoming", request: task.request });
+    this.armSync(task);
+  }
+
+  private armSync(task: SyncTask) {
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => {
+      if (this.syncTask !== task) return;
+      const error = "同步请求已超时，请重新发起";
+      if (this.task?.sync === task) this.fail(error, true);
+      else this.finishSync(task, error);
+    }, TRANSFER_TIMEOUT_MS);
+  }
+
+  async requestSync(request: VideoSyncRequest): Promise<void> {
+    if (this.busy()) throw new Error("请先完成当前视频操作");
+    if (!validSyncRequest(request)) throw new Error("同步请求无效");
+    const context = this.options.context();
+    if (!context) throw new Error("请等待对方上线并建立加密连接");
+    // Capture the values at the user's explicit sync action.
+    const task: SyncTask = { attemptId: generateMessageId(), request: JSON.parse(JSON.stringify(request)),
+      context: { ...context }, generation: this.generation, direction: "sending" };
+    this.startSync(task);
+    try { await this.sendSync(task, "sync_offer"); }
+    catch (cause) { this.finishSync(task, message(cause)); }
+  }
+
+  async acceptSync(apply: ApplySync): Promise<void> {
+    const task = this.syncTask;
+    if (!task || task.direction !== "receiving" || this.state.sync?.phase !== "incoming") return;
+    if (!this.syncCurrent(task)) { this.finishSync(task, "连接已变更，请重新同步"); return; }
+    task.apply = apply;
+    await this.applySync(task, true);
+  }
+
+  private async applySync(task: SyncTask, canRequestCopy: boolean) {
+    if (!this.syncCurrent(task) || !task.apply) return;
+    this.emitSync({ phase: "applying", request: task.request });
+    try {
+      const result = await task.apply(task.request, () => this.syncCurrent(task));
+      if (!this.syncCurrent(task)) return;
+      if (result === "missing") {
+        if (!canRequestCopy || task.request.kind !== "playback") throw new Error("无法读取同步视频");
+        this.emitSync({ phase: "waiting-video", request: task.request });
+        this.armSync(task);
+        await this.sendSync(task, "sync_need_video");
+        return;
+      }
+      await this.sendSync(task, "sync_accepted");
+      this.finishSync(task);
+    } catch (cause) {
+      const error = message(cause);
+      try { await this.sendSync(task, "sync_rejected", error.slice(0, 160)); } catch { /* Locally report the original failure. */ }
+      this.finishSync(task, error);
+    }
+  }
+
+  async rejectSync(): Promise<void> {
+    const task = this.syncTask;
+    if (!task || this.state.sync?.phase === "applying") return;
+    try { await this.sendSync(task, "sync_rejected", "对方拒绝或取消了同步请求"); }
+    catch { /* The local dismissal still takes effect after disconnection. */ }
+    if (this.task?.sync === task) { this.fail("同步请求已取消", true); return; }
+    this.finishSync(task, "同步请求已取消");
+  }
+
+  private async resendSyncVideo(sync: SyncTask) {
+    if (sync.request.kind !== "playback" || sync.resending) return;
+    sync.resending = true;
+    try {
+      const { id, sha256 } = sync.request.video;
+      const storageGeneration = await this.captureStorageGeneration(sync.generation);
+      if (storageGeneration === undefined || !this.syncCurrent(sync)) return;
+      const items = await listVideos(this.options.scope);
+      const video = items.find(item => item.id === id && item.sha256 === sha256);
+      const blob = video ? await readVideo(this.options.scope, id) : undefined;
+      if (!this.syncCurrent(sync)) return;
+      if (!video || !blob) throw new Error("发起方的本地视频已移除");
+      if (!await this.checkStorageGeneration(storageGeneration, sync.generation) || !this.syncCurrent(sync)) return;
+      const attemptId = generateMessageId();
+      const { name, size } = video;
+      const metadata = { id, sha256, name, size };
+      const task = this.startOffer(metadata, blob, attemptId, sync.context, storageGeneration, sync);
+      await this.send(task, { kind: "offer", attemptId, video: metadata, syncAttemptId: sync.attemptId });
+    } catch (cause) {
+      const error = message(cause);
+      try { await this.sendSync(sync, "sync_rejected", error.slice(0, 160)); } catch { /* The other side will time out. */ }
+      if (this.task?.sync === sync) this.fail(error, true);
+      else this.finishSync(sync, error);
+    }
   }
 
   private current(task: Task): boolean {
@@ -109,6 +269,7 @@ export class VideoTransfer {
   }
 
   private arm(task: Task) {
+    if (task.sync && this.syncTask === task.sync) this.armSync(task.sync);
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       if (this.task === task) this.fail("视频传输超时，请重新分享", true);
@@ -146,6 +307,7 @@ export class VideoTransfer {
 
   private fail(error: string, notify = false) {
     const task = this.task;
+    if (this.syncTask) this.finishSync(this.syncTask, error);
     // Capture the already-encrypted cancellation before invalidating the task.
     if (notify && task && this.current(task)) {
       const context = task.context;
@@ -167,12 +329,18 @@ export class VideoTransfer {
 
   private releasePreparing() {
     if (this.preparing) {
+      this.preparing.abort?.abort();
       void releaseVideo(this.options.scope, this.preparing.id, this.preparing.attemptId).catch(() => {});
       this.preparing = null;
     }
   }
 
   reset() {
+    if (this.syncTask) this.remember(this.syncTask.attemptId);
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = undefined;
+    this.syncTask = null;
+    this.state = { ...this.state, sync: undefined };
     const task = this.task;
     this.task = null;
     this.generation++;
@@ -213,27 +381,42 @@ export class VideoTransfer {
   cancel() { this.fail("本次视频分享已取消", true); }
 
   private busy(): boolean {
-    return Boolean(this.task || this.preparing || this.state.phase === "preparing");
+    return Boolean(this.syncTask || this.task || this.preparing || this.state.phase === "preparing");
   }
 
-  async share(file: File): Promise<void> {
+  async share(file: File, { compress = false } = {}): Promise<void> {
     if (this.busy()) return;
     const generation = this.generation;
     const context = this.options.context();
     if (!context) { this.emit({ phase: "error", progress: 0, error: "请等待对方上线并建立加密连接" }); return; }
-    this.emit({ phase: "preparing", direction: "sending", name: file.name, progress: 0 });
     const id = generateMessageId(), attemptId = generateMessageId();
-    this.preparing = { id, attemptId };
+    const abort = compress ? new AbortController() : undefined;
+    this.preparing = { id, attemptId, abort };
+    this.emit({ phase: compress ? "compressing" : "preparing", direction: "sending", name: file.name, progress: 0 });
     try {
       // Read the picker-backed file immediately, once. Saving or later slicing the
       // original File can lose access after picker reset, cloud eviction or edits.
-      const [buffer, storageGeneration] = await Promise.all([
-        snapshotMp4(file),
+      let [buffer, storageGeneration] = await Promise.all([
+        snapshotMp4(file, compress ? VIDEO_MAX_COMPRESSION_INPUT_BYTES : VIDEO_MAX_BYTES),
         this.captureStorageGeneration(generation)
       ]);
       if (storageGeneration === undefined) return;
       if (generation !== this.generation) return;
       this.preparing!.storageGeneration = storageGeneration;
+      if (abort) {
+        const snapshot = new File([buffer], file.name, { type: "video/mp4", lastModified: file.lastModified });
+        const result = await compressVideo(snapshot, {
+          signal: abort.signal,
+          onProgress: progress => {
+            if (generation === this.generation) this.emit({ phase: "compressing", direction: "sending", name: file.name, progress });
+          }
+        });
+        if (generation !== this.generation) return;
+        if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 25 MiB，请先裁剪视频再上传");
+        if (result.compressed) buffer = await snapshotMp4(result.file);
+        if (generation !== this.generation) return;
+        this.emit({ phase: "preparing", direction: "sending", name: file.name, progress: 0 });
+      }
       const blob = new Blob([buffer], { type: "video/mp4" });
       await reserveVideo(this.options.scope, id, attemptId, storageGeneration);
       if (generation !== this.generation) { await releaseVideo(this.options.scope, id, attemptId); return; }
@@ -244,8 +427,8 @@ export class VideoTransfer {
       if (generation !== this.generation) return;
       if (!await this.checkStorageGeneration(storageGeneration, generation)) return;
       this.preparing = null;
-      this.startOffer(video, blob, attemptId, context, storageGeneration);
-      await this.send(this.task!, { kind: "offer", attemptId, video });
+      const task = this.startOffer(video, blob, attemptId, context, storageGeneration);
+      await this.send(task, { kind: "offer", attemptId, video });
     } catch (cause) {
       if (generation === this.generation) this.fail(message(cause), true);
     } finally {
@@ -253,13 +436,14 @@ export class VideoTransfer {
     }
   }
 
-  private startOffer(video: Video, blob: Blob, attemptId: string, context: Context, storageGeneration: number) {
+  private startOffer(video: Video, blob: Blob, attemptId: string, context: Context, storageGeneration: number, sync?: SyncTask) {
     const live = this.options.context();
     if (live?.key !== context.key || live.peerId !== context.peerId || live.keyEpoch !== context.keyEpoch) throw new Error("连接已变更，视频已保存在本机");
-    const task: Task = { video, blob, attemptId, context, direction: "sending", chunks: [], next: 0, accepted: false, generation: this.generation, storageGeneration, reservationOwner: generateMessageId() };
+    const task: Task = { video, blob, attemptId, context, direction: "sending", chunks: [], next: 0, accepted: false, generation: this.generation, storageGeneration, reservationOwner: generateMessageId(), sync };
     this.task = task;
     this.arm(task);
     this.emit({ phase: "offered", direction: "sending", name: video.name, progress: 0 });
+    return task;
   }
 
   async accept(): Promise<void> {
@@ -316,11 +500,44 @@ export class VideoTransfer {
   }
 
   private async handle(body: Body, context: Context) {
+    if (body.kind === "sync_offer") {
+      if (!validSyncRequest(body.request)) return;
+      if ((this.seen.get(body.attemptId) ?? 0) > Date.now() || this.syncTask?.attemptId === body.attemptId) return;
+      if (this.busy()) {
+        const encrypted = await encryptText(context.key, JSON.stringify({ kind: "sync_rejected", attemptId: body.attemptId, reason: "对方正在进行视频操作，请稍后重试" }));
+        const generation = this.generation;
+        await this.options.send({ type: "video_packet", keyEpoch: context.keyEpoch, ...encrypted }, context.peerId, () => {
+          const live = this.options.context();
+          return generation === this.generation && live?.key === context.key && live.peerId === context.peerId && live.keyEpoch === context.keyEpoch;
+        });
+        this.remember(body.attemptId);
+        return;
+      }
+      this.startSync({ attemptId: body.attemptId, request: body.request, context: { ...context }, generation: this.generation, direction: "receiving" });
+      return;
+    }
+    if (body.kind === "sync_need_video" || body.kind === "sync_accepted" || body.kind === "sync_rejected") {
+      const sync = this.syncTask;
+      if (!sync || !this.syncCurrent(sync) || sync.attemptId !== body.attemptId) return;
+      if (body.kind === "sync_rejected") {
+        const error = typeof body.reason === "string" ? body.reason.slice(0, 160) : "对方拒绝了同步请求";
+        if (this.task?.sync === sync) this.fail(error);
+        else this.finishSync(sync, error);
+      } else if (sync.direction === "sending") {
+        if (body.kind === "sync_accepted") this.finishSync(sync);
+        else await this.resendSyncVideo(sync);
+      }
+      return;
+    }
     if (body.kind === "offer") {
       if (!validVideo(body.video)) throw new Error("视频文件详情无效");
       if ((this.seen.get(body.attemptId) ?? 0) > Date.now()) return;
       if (this.task?.attemptId === body.attemptId) return;
-      if (this.busy()) {
+      const sync = this.syncTask;
+      const syncMatch = sync && this.syncCurrent(sync) && sync.direction === "receiving" &&
+        this.state.sync?.phase === "waiting-video" && !this.task && body.syncAttemptId === sync.attemptId &&
+        sync.request.kind === "playback" && body.video.id === sync.request.video.id && body.video.sha256 === sync.request.video.sha256;
+      if (!syncMatch && (this.busy() || body.syncAttemptId !== undefined)) {
         const existing = this.task;
         // Explicitly reject the new offer without replacing an ongoing task.
         const encrypted = await encryptText(context.key, JSON.stringify({kind:"cancel",id:body.video.id,attemptId:body.attemptId,reason:"对方正在分享其他视频，请稍后重试"}));
@@ -331,9 +548,9 @@ export class VideoTransfer {
       }
       const generation = this.generation;
       const storageGeneration = await this.captureStorageGeneration(generation);
-      if (storageGeneration === undefined || this.busy()) return;
+      if (storageGeneration === undefined || (syncMatch ? !this.syncCurrent(sync) : this.busy())) return;
       const { id, name, size, sha256 } = body.video;
-      const task: Task = { video: { id, name, size, sha256 }, attemptId: body.attemptId, context, direction: "receiving", chunks: [], next: 0, accepted: false, generation: this.generation, storageGeneration, reservationOwner: generateMessageId() };
+      const task: Task = { video: { id, name, size, sha256 }, attemptId: body.attemptId, context, direction: "receiving", chunks: [], next: 0, accepted: false, generation: this.generation, storageGeneration, reservationOwner: generateMessageId(), sync: syncMatch ? sync : undefined };
       this.task = task;
       this.arm(task);
       this.emit({phase:"incoming",direction:"receiving",name:task.video.name,progress:0});
@@ -383,5 +600,9 @@ export class VideoTransfer {
     this.task = null;
     this.release(task);
     this.emit({phase:"complete",direction:task.direction,name:task.video.name,progress:1});
+    if (task.sync) {
+      this.armSync(task.sync);
+      if (task.direction === "receiving") void this.applySync(task.sync, false);
+    }
   }
 }

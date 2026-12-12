@@ -1,17 +1,22 @@
 .room-videos { flex-shrink: 0; border-bottom: 1px solid #ddd; background: inherit; min-width: 0; padding-top: env(safe-area-inset-top); }
-.video-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 12px; }
-.video-toolbar button, .video-dialog-header button { font-size: 12px; min-height: 40px; padding: 6px 10px; }
+.video-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 3px 6px; }
+.video-toolbar button, .video-dialog-header button { font-size: 12px; min-height: 28px; padding: 2px 6px; border-radius: 7px; }
+.video-expand { margin-inline-start: auto; }
+.video-sync-control { position: relative; }
+.video-sync-options { position: absolute; z-index: 3; inset: calc(100% + 4px) 0 auto auto; display: grid; gap: 4px; width: max-content; padding: 4px; border: 1px solid #ddd; border-radius: 8px; background: #fff; box-shadow: 0 4px 14px #0003; }
+:root[data-theme=dark] .video-sync-options { background: #202824; border-color: #444; }
+.video-sync-removals { flex-basis: 100%; max-height: 5em; overflow: auto; margin: 0; padding-inline-start: 20px; font-size: 12px; overflow-wrap: anywhere; }
 .video-incoming { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .video-incoming-name { flex: 1 1 0; min-width: 0; font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .video-toolbar .video-accept { background: #ffdf91; color: #442500; border-color: #bc6d16; font-weight: 650; animation: video-attention 650ms ease-in-out 2; }
 @keyframes video-attention { 50% { background-color: #ffc851; box-shadow: 0 0 0 3px #ed950e70; } }
 @media (prefers-reduced-motion: reduce) { .video-toolbar .video-accept { animation: none; } }
 .video-help { font-size: 11px; color: #707070; }
-.video-player-area { margin: 0 12px 8px; min-width: 0; background: #111; color: #fff; border-radius: 8px; overflow: hidden; }
-.video-now-playing { padding: 4px 8px; font-size: 11px; overflow-wrap: anywhere; }
-.video-player-area video { display: block; width: 100%; max-height: 27dvh; background: #111; }
-.video-actions button, .video-transfer-status button, .video-delete-confirm button { font-size: 12px; min-height: 36px; padding: 6px 10px; }
-.video-transfer-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 12px 6px; font-size: 12px; }
+.video-player-area { min-width: 0; text-align: center; }
+.video-now-playing { font-size: 12px; }
+.video-player-area video { display: block; width: min(100%, calc(48dvh * var(--video-aspect, 1.7778))); height: auto; margin-inline: auto; background: #111; }
+.video-actions button, .video-transfer-status button, .video-delete-confirm button { font-size: 12px; min-height: 28px; padding: 2px 6px; border-radius: 7px; }
+.video-transfer-status { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 6px 3px; font-size: 12px; }
 .video-transfer-status progress { width: 76px; height: 10px; }
 .video-error { padding: 0 12px 6px; }
 .video-list-dialog { width: min(460px, calc(100% - 32px)); max-height: min(75dvh, calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom))); padding: 0; color: inherit; background: #fff; border: 1px solid #ddd; border-radius: 14px; overscroll-behavior: contain; }
@@ -24,6 +29,8 @@
 .video-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 0; border-top: 1px solid #ddd; }
 :root[data-theme=dark] .video-list li { border-color: #444; }
 .video-item-name { flex: 1; min-width: 80px; font-size: 13px; overflow-wrap: anywhere; }
+.video-cover { position: relative; display: grid; place-items: center; flex: 0 0 64px; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 4px; background: #282b29; color: #fff; font-size: 12px; }
+.video-cover video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .video-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .video-actions button[aria-pressed=true] { border-color: currentColor; font-weight: 650; }
 .video-delete-confirm { flex-basis: 100%; padding: 8px; margin-top: 4px; border: 1px solid #b98535; border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
@@ -36,7 +43,8 @@
 .video-storage-actions { display: flex; flex-direction: column; gap: 6px; }
 .video-storage-actions button { font-size: 12px; }
 :root[data-theme=dark] .video-help { color: #b5b5b5; }
-@media (max-height: 550px) { .video-player-area video { max-height: 20dvh; } }
-
-.room-videos + .room-header { padding-top: 14px; }
-.room-videos + .room-header.room-header-with-player { padding-top: 5px; padding-bottom: 5px; justify-content: flex-end; }
+.room-shell .room-header { padding: calc(4px + env(safe-area-inset-top)) 8px 4px; }
+.room-shell .room-videos + .room-header { padding-top: 4px; }
+.room-shell .room-header h1 { font-size: 16px; line-height: 1.25; }
+.room-shell .room-subtitle { margin-top: 1px; }
+.room-shell .room-actions button { min-height: 28px; padding: 2px 6px; border-radius: 7px; }

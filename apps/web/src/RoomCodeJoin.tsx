@@ -69,7 +69,7 @@ export function RoomCodeJoin({ saveCreator }: { saveCreator: (roomId: string, to
       <form onSubmit={event => void submit(event)}>
         <label htmlFor="room-code-input">共同暗号</label>
         <input id="room-code-input" value={code} disabled={busy} onChange={event => changeCode(event.target.value)} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} aria-describedby="room-code-help" required />
-        <p id="room-code-help">12–128 个字符，区分大小写；忽略首尾空格。建议生成随机暗号，避免常用短语、个人信息，切勿使用其他账户的密码。</p>
+        <p id="room-code-help">暗号长度须为 12–128，每个汉字按 2 个字符计。区分大小写，忽略首尾空格。建议生成随机暗号，避免使用常用短语、个人信息或其他账户的密码。</p>
         <div className="room-code-actions">
           <button type="button" disabled={busy} onClick={() => changeCode(generateRoomCode())}>生成随机暗号</button>
           <button type="submit" className="primary-button" disabled={busy}>{busy ? '正在安全生成链接…' : '获取房间链接'}</button>

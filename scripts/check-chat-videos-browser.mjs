@@ -1,7 +1,7 @@
 // Disposable loopback server with the production build. Requires ffmpeg and Playwright.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -108,6 +108,19 @@ try {
   phase = 'third video never remounts or interrupts playing clips while chat stays available';
   const leftSrc = await startPlaying(alice,'alice-private-one.mp4');
   const rightSrc = await startPlaying(bob,'bob-private-two.mp4');
+  for (const page of [alice, bob]) {
+    assert.equal(await page.locator('.room-header').count(), 0);
+    assert.equal(await player(page).evaluate(element => getComputedStyle(element.parentElement).padding), '0px');
+    await button(page, '收起').click();
+    await button(page, '退出房间').waitFor();
+    await player(page).waitFor({ state: 'hidden' });
+    await button(page, '展开').click();
+    await player(page).waitFor();
+    await player(page).evaluate(async element => {
+      await element.play();
+      element.__interruptions.length = 0;
+    });
+  }
   const original = join(tmp, 'third-private.mp4');
   await copyFile(fixture, original);
   await alice.getByLabel('选择视频',{exact:true}).setInputFiles(original);
@@ -161,11 +174,53 @@ try {
   await open(bob);
   await play(bob,'third-private.mp4').waitFor();
   assert.equal(await videoList(bob).getByRole('listitem').count(),3);
+  await videoList(bob).locator('.video-cover video:not([hidden])').first().waitFor();
+  await close(bob);
   const other = await newPage(aliceContext);
   await createRoom(other);
   await open(other);
   assert.equal(await play(other,'alice-private-one.mp4').count(),0);
   await other.close();
+
+  phase = 'consent-based playback sync, including a missing copy';
+  await player(alice).evaluate(element => { element.pause(); element.currentTime = 2.5; });
+  await button(alice, '同步').click();
+  await button(alice, '进度同步').click();
+  await button(bob, '拒绝同步').click();
+  assert.equal(await player(bob).isVisible(), false);
+  await alice.getByText('对方拒绝或取消了同步请求', { exact: true }).waitFor();
+  await open(bob);
+  await button(bob, '移除：third-private.mp4').click();
+  await button(bob, '确认移除').click();
+  await play(bob, 'third-private.mp4').waitFor({ state: 'detached' });
+  await close(bob);
+  await button(alice, '同步').click();
+  await button(alice, '进度同步').click();
+  await button(bob, '接受同步').click();
+  await button(bob, '接收视频').click();
+  await alice.getByText('同步完成', { exact: true }).waitFor();
+  await bob.waitForFunction(() => {
+    const element = document.querySelector('video[aria-label="视频播放器"]');
+    return element?.title === 'third-private.mp4' && element.paused && Math.abs(element.currentTime - 2.5) < 0.2;
+  });
+
+  phase = 'list sync only removes the copies shown in the confirmation';
+  await open(alice);
+  await button(alice, '移除：bob-private-two.mp4').click();
+  await button(alice, '确认移除').click();
+  await play(alice, 'bob-private-two.mp4').waitFor({ state: 'detached' });
+  await close(alice);
+  await button(alice, '同步').click();
+  await button(alice, '视频列表同步').click();
+  const removals = bob.getByRole('list', { name: '将移除的本机视频' });
+  await removals.waitFor();
+  assert.deepEqual(await removals.getByRole('listitem').allTextContents(), ['bob-private-two.mp4']);
+  await button(bob, '确认移除').click();
+  await bob.getByText('同步完成', { exact: true }).waitFor();
+  await open(bob);
+  assert.equal(await play(bob, 'bob-private-two.mp4').count(), 0);
+  assert.equal(await play(bob, 'third-private.mp4').count(), 1);
+  await close(bob);
 
   phase = 'homepage cleanup removes local videos, not other browser copies or chat';
   // Age exactly one saved record without tampering with the signed wire timestamps.
@@ -191,6 +246,7 @@ try {
   await home.goto(origin.origin);
   await home.getByText('本地存储',{exact:true}).click();
   await open(alice);
+  await open(bob);
   await button(home,'清理 30 天前的视频').click();
   await button(home,'确认清理').click();
   await play(alice,'alice-private-one.mp4').waitFor({state:'detached'});
@@ -203,6 +259,45 @@ try {
   await close(alice);
   await close(bob);
   await alice.getByText('chat while sharing a new video',{exact:true}).waitFor();
+
+  phase = 'compress a large MP4 in the browser before sending';
+  await alice.bringToFront();
+  const largeFixture = join(tmp, 'compress-private.mp4');
+  execFileSync('ffmpeg', ['-v','error','-f','lavfi','-i','testsrc2=size=960x540:rate=30','-f','lavfi','-i','sine=frequency=440','-t','3','-c:v','libx264','-crf','10','-threads','2','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',largeFixture], {stdio:'inherit'});
+  const largeClip = await readFile(largeFixture);
+  const [chooser] = await Promise.all([alice.waitForEvent('filechooser'), button(alice, '压缩上传').click()]);
+  await chooser.setFiles(largeFixture);
+  await alice.getByLabel('视频压缩进度').waitFor();
+  await button(bob, '接收视频').click();
+  await startPlaying(bob, 'compress-private.mp4');
+  const receivedBytes = await bob.evaluate(() => new Promise((resolve, reject) => {
+    const opening = indexedDB.open('elm-chat-videos');
+    opening.onerror = () => reject(opening.error);
+    opening.onsuccess = () => {
+      const db = opening.result;
+      const transaction = db.transaction(['videos', 'blobs'], 'readonly');
+      const metadata = transaction.objectStore('videos').getAll();
+      let reading;
+      metadata.onsuccess = () => {
+        const item = metadata.result.find(record => record.name === 'compress-private.mp4');
+        if (item) reading = transaction.objectStore('blobs').get([item.roomId, item.sessionId, item.id]);
+      };
+      transaction.oncomplete = () => {
+        db.close();
+        if (!reading?.result?.blob) { reject(new Error('No compressed copy')); return; }
+        reading.result.blob.arrayBuffer().then(buffer => resolve(Array.from(new Uint8Array(buffer))), reject);
+      };
+      transaction.onabort = () => { db.close(); reject(transaction.error); };
+    };
+  }));
+  const compressedSize = receivedBytes.length;
+  assert.ok(compressedSize < largeClip.length * 0.8, 'Compressed upload should substantially reduce transferred bytes');
+  const receivedFile = join(tmp, 'received.mp4');
+  await writeFile(receivedFile, Buffer.from(receivedBytes));
+  const { streams } = JSON.parse(execFileSync('ffprobe', ['-v','error','-count_frames','-show_entries','stream=codec_type,duration,nb_read_frames','-of','json',receivedFile], {encoding:'utf8'}));
+  const picture = streams.find(stream => stream.codec_type === 'video');
+  assert.ok(Number(picture?.nb_read_frames) >= 40 && Number(picture?.duration) >= 2.5, 'Keep moving video and the original duration');
+  assert.ok(streams.some(stream => stream.codec_type === 'audio' && Number(stream.duration) >= 2.5), 'Keep the audio track');
 
   phase = 'expired room retains only local playback';
   assert.equal(await alice.evaluate(async () => {
@@ -220,7 +315,7 @@ try {
   assert.equal(await button(bob,'上传视频').isEnabled(),false);
   await startPlaying(bob,'third-private.mp4');
   assert.deepEqual(errors,[]);
-  console.log('PASS encrypted MP4 relay, independent playback, reload/expired room and room isolation, age/all cleanup (desktop and mobile-layout Chromium)');
+  console.log(`PASS compact player, covers, encrypted MP4 relay and sync, compression (${largeClip.length} → ${compressedSize} bytes), offline playback and room isolation (Chromium)`);
 } catch(error) {
   // Do not print invite URLs from Playwright diagnostics.
   console.error(`FAIL ${phase}: ${String(error.message).replace(/https?:\/\/[^\s"')]+/g,'[loopback URL]')}`);

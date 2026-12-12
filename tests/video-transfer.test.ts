@@ -11,6 +11,7 @@ vi.mock("../apps/web/src/video-storage", () => {
   const itemKey = (scope: {roomId:string;sessionId:string}, id:string) => scope.roomId + "/" + scope.sessionId + "/" + id;
   class VideoReservationConflict extends Error {}
   return {
+    MAX_SAVED_VIDEOS: 8,
     VideoReservationConflict,
     readVideoStorageGeneration: vi.fn(async () => storage.generation),
     reserveVideo: vi.fn(async (scope, id, attempt, expectedGeneration) => {
@@ -311,5 +312,122 @@ describe("encrypted video transfer", () => {
     expect(controller.state.phase).toBe("error");
     expect(controller.state.error).toContain("超时");
     expect(storage.items.size).toBe(1);
+  });
+});
+
+
+describe("encrypted video synchronization", () => {
+  const playback = () => ({ kind: "playback" as const, video: { id: crypto.randomUUID(), name: "private.mp4", sha256: "a".repeat(43) }, currentTime: 23.5, paused: false });
+
+  it("encrypts playback details and applies only after explicit acceptance", async () => {
+    const {a,b,packets} = await pair();
+    const request = playback();
+    await a.requestSync(request);
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    expect(JSON.stringify(packets)).not.toContain("private.mp4");
+    expect(a.state.sync?.phase).toBe("offered");
+    expect(storage.items.size).toBe(0);
+    const apply = vi.fn(async (received, current) => {
+      expect(received).toEqual(request);
+      expect(current()).toBe(true);
+    });
+    await b.acceptSync(apply);
+    await waitFor(() => a.state.sync?.phase === "complete");
+    expect(apply).toHaveBeenCalledOnce();
+    expect(b.state.sync?.phase).toBe("complete");
+    await b.acceptSync(apply);
+    expect(apply).toHaveBeenCalledOnce();
+  });
+
+  it("supports an explicitly empty list and rejection without applying", async () => {
+    const {a,b} = await pair();
+    await a.requestSync({ kind: "list", videos: [] });
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    expect(b.state.sync?.request).toEqual({ kind: "list", videos: [] });
+    await b.rejectSync();
+    await waitFor(() => a.state.sync?.phase === "error");
+    const apply = vi.fn();
+    await b.acceptSync(apply);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("reports receiver application failures to both participants", async () => {
+    const {a,b} = await pair();
+    await a.requestSync(playback());
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    await b.acceptSync(async () => { throw new Error("本机没有这个视频，请先接收视频"); });
+    await waitFor(() => a.state.sync?.phase === "error");
+    expect(a.state.sync?.error).toContain("请先接收视频");
+    expect(b.state.sync?.error).toContain("请先接收视频");
+  });
+
+  it("rejects sync while transferring and prevents uploads during a pending sync", async () => {
+    const {a,b} = await pair();
+    await a.share(movie(100));
+    await waitFor(() => b.state.phase === "incoming");
+    await expect(b.requestSync(playback())).rejects.toThrow("完成当前视频操作");
+    a.reset(); b.reset();
+    await a.requestSync(playback());
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    const count = storage.items.size;
+    await b.share(movie(100));
+    expect(storage.items.size).toBe(count);
+    expect(b.state.phase).toBe("idle");
+  });
+
+  it("invalidates an accepted async action on reset and ignores replayed requests", async () => {
+    const {a,b,packets} = await pair();
+    await a.requestSync(playback());
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    let release!: () => void;
+    let stillCurrent!: () => boolean;
+    const applying = b.acceptSync(async (_, current) => {
+      stillCurrent = current;
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    b.reset();
+    expect(stillCurrent()).toBe(false);
+    release();
+    await applying;
+    expect(b.state.sync).toBeUndefined();
+    // Replays of completed/rejected attempts must not redisplay a prompt.
+    a.reset();
+    await a.requestSync(playback());
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    const replay = packets[packets.length - 1];
+    await b.rejectSync();
+    await waitFor(() => a.state.sync?.phase === "error");
+    b.receive(replay, "a");
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(b.state.sync?.phase).toBe("error");
+  });
+
+  it("rejects malformed sync data and a changed encryption context", async () => {
+    const {a,b,key,bContext} = await pair();
+    await expect(a.requestSync({ ...playback(), currentTime: -1 })).rejects.toThrow("无效");
+    const encrypted = await encryptText(key, JSON.stringify({kind:"sync_offer", attemptId:crypto.randomUUID(), request:{kind:"list",videos:Array(9).fill({id:crypto.randomUUID(),sha256:"a".repeat(43)})}}));
+    b.receive({type:"video_packet",keyEpoch:1,...encrypted}, "a");
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(b.state.sync).toBeUndefined();
+    await a.requestSync(playback());
+    await waitFor(() => b.state.sync?.phase === "incoming");
+    bContext.keyEpoch++;
+    const apply = vi.fn();
+    await b.acceptSync(apply);
+    expect(apply).not.toHaveBeenCalled();
+    expect(b.state.sync?.error).toContain("连接已变更");
+  });
+
+  it("expires pending requests and unlocks later video operations", async () => {
+    const context = {peerId:"b",key:await deriveRoomKey(generateRoomSecret()),keyEpoch:1};
+    vi.useFakeTimers();
+    const controller = new VideoTransfer({scope:{roomId:"room",sessionId:"a"},context:()=>context,send:async()=>true,onState:()=>{}});
+    active.push(controller);
+    await controller.requestSync(playback());
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(controller.state.sync?.phase).toBe("error");
+    expect(controller.state.sync?.error).toContain("超时");
+    await controller.share(movie(100));
+    expect(controller.state.phase).toBe("offered");
   });
 });

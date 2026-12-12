@@ -3,11 +3,15 @@ import { bytesToBase64Url, base64UrlToBytes } from '@elm-chat/crypto';
 const encoder = new TextEncoder();
 const namespace = 'elm-chat:room-code:v1';
 const browserSeedKey = `${namespace}:browser-seed`;
+const hanCharacter = /[\p{Unified_Ideograph}〇]/u;
 
 export function normalizeRoomCode(value: string): string {
   const code = value.trim().normalize('NFC');
-  const length = Array.from(code).length;
-  if (length < 12 || length > 128) throw new Error('暗号需要 12–128 个字符，区分大小写。');
+  let length = 0;
+  for (const character of code) {
+    length += hanCharacter.test(character) ? 2 : 1;
+  }
+  if (length < 12 || length > 128) throw new Error('暗号长度须为 12–128，每个汉字按 2 个字符计。');
   return code;
 }
 

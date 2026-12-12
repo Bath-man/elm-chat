@@ -2632,14 +2632,14 @@ function RoomPage({ roomId }: { roomId: string }) {
   return <main className="room-shell">
     {showVideos && <RoomVideos scope={videoScope} enabled canShare={!localOnly && keyReady && presence.count > 1}
       transfer={videoTransfer} state={videoState} onPlayerVisibilityChange={setVideoPlayerVisible} />}
-    <header className={showVideos && videoPlayerVisible ? "room-header room-header-with-player" : "room-header"}>
-      <div hidden={showVideos && videoPlayerVisible}><h1>匿名聊天</h1><p className="room-subtitle">{!historyLoaded ? "正在读取本地记录…" : localOnly ? "仅本地记录 · 房间已失效" : !ready ? restoringSession ? t("restoringSession") : "正在连接…" : !keyReady ? connection : presence.count > 1 ? "对方在线 · 端到端加密" : "等待对方上线 · 端到端加密"}</p></div>
+    {!(showVideos && videoPlayerVisible) && <header className="room-header">
+      <div><h1>匿名聊天</h1><p className="room-subtitle">{!historyLoaded ? "正在读取本地记录…" : localOnly ? "仅本地记录 · 房间已失效" : !ready ? restoringSession ? t("restoringSession") : "正在连接…" : !keyReady ? connection : presence.count > 1 ? "对方在线 · 端到端加密" : "等待对方上线 · 端到端加密"}</p></div>
       <div className="room-actions">
         <ThemeToggle />
         {!localOnly && isCreator && <button className="secondary-button" onClick={handleShareInvite} ref={inviteTriggerRef} disabled={!ready || presence.count >= 2}>邀请</button>}
         <button className="secondary-button" onClick={exitRoom}>退出房间</button>
       </div>
-    </header>
+    </header>}
     {localOnly && <p className="local-note" role="status">房间已失效。<a href="/">创建新房间</a></p>}
     {!localOnly && interactionState.pin && <aside className="pinned-area" aria-label="共享置顶">
       <div className="pinned-bubble" style={{ backgroundColor: interactionState.pin.color, color: contrastColor(interactionState.pin.color) }}>

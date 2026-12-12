@@ -19,6 +19,15 @@ describe('homepage room codes', () => {
     expect(normalizeRoomCode('😀'.repeat(12))).toBe('😀'.repeat(12));
   });
 
+  it('counts each Han character as two units, including supplementary characters', () => {
+    expect(normalizeRoomCode('  雾灯松影潮𠮷  ')).toBe('雾灯松影潮𠮷');
+    expect(normalizeRoomCode('雾灯松影AB12')).toBe('雾灯松影AB12');
+    expect(normalizeRoomCode('〇'.repeat(6))).toBe('〇'.repeat(6));
+    expect(() => normalizeRoomCode('雾灯松影潮。')).toThrow('每个汉字按 2 个字符计');
+    expect(normalizeRoomCode('雾'.repeat(64))).toBe('雾'.repeat(64));
+    expect(() => normalizeRoomCode('雾'.repeat(64) + 'A')).toThrow('12–128');
+  });
+
   it('generates a usable 128-bit random code rather than a short room number', () => {
     const first = generateRoomCode();
     expect(first).toMatch(/^[A-Za-z0-9_-]{22}$/);

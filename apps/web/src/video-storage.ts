@@ -230,6 +230,26 @@ export function removeVideo(scope: VideoScope, id: string): Promise<void> {
     return () => undefined;
   });
 }
+
+/** Delete only the scoped copies previewed by the recipient before accepting sync. */
+export function removeSyncedVideos(scope: VideoScope, copies: readonly Pick<SavedVideo, 'id' | 'sha256' | 'savedAt'>[], current: () => boolean): Promise<number> {
+  if (copies.length === 0) return Promise.resolve(0);
+  return transact('readwrite', ({ store, read, fail }) => {
+    let removed = 0;
+    for (const copy of copies) {
+      const copyKey = key(scope, copy.id);
+      read(store('videos').get(copyKey), (row: StoredVideo | undefined) => {
+        if (!current()) { fail(new Error('同步请求已失效')); return; }
+        if (row?.sha256 !== copy.sha256 || row.savedAt !== copy.savedAt) return;
+        // An independently reserved receive can still write a fresh copy.
+        store('videos').delete(copyKey);
+        store('blobs').delete(copyKey);
+        removed++;
+      });
+    }
+    return () => removed;
+  });
+}
 export function summarizeVideos(before?: number): Promise<Totals> {
   return transact('readonly', ({ store, read }) => {
     let summary: Totals = { count: 0, bytes: 0 };
