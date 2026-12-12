@@ -28,34 +28,46 @@ function VideoCover({ scope, id }: { scope: VideoScope; id: string }) {
   useEffect(() => {
     let active = true;
     let source: string | undefined;
-    let videoSource: string | undefined;
+    let releaseDecoder: (() => void) | undefined;
     void readVideo(scope, id).then(blob => {
       if (!active || !blob) return;
       const video = document.createElement('video');
-      const videoUrl = videoSource = URL.createObjectURL(blob);
+      const videoUrl = URL.createObjectURL(blob);
+      const release = releaseDecoder = () => {
+        releaseDecoder = undefined;
+        video.onloadeddata = video.onerror = null;
+        video.removeAttribute('src');
+        video.load();
+        URL.revokeObjectURL(videoUrl);
+      };
       video.muted = true;
+      video.playsInline = true;
       video.preload = 'auto';
       video.onloadeddata = () => {
-        if (!active || !video.videoWidth || !video.videoHeight) return;
-        const canvas = document.createElement('canvas');
-        const scale = Math.min(1, 480 / video.videoWidth);
-        canvas.width = Math.round(video.videoWidth * scale);
-        canvas.height = Math.round(video.videoHeight * scale);
-        const context = canvas.getContext('2d');
-        if (!context) return;
-        context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        canvas.toBlob(image => {
-          if (active && image) setUrl(source = URL.createObjectURL(image));
-        }, 'image/jpeg', 0.82);
+        try {
+          if (!active || !video.videoWidth || !video.videoHeight) return;
+          const canvas = document.createElement('canvas');
+          const scale = Math.min(1, 480 / video.videoWidth);
+          canvas.width = Math.round(video.videoWidth * scale);
+          canvas.height = Math.round(video.videoHeight * scale);
+          const context = canvas.getContext('2d');
+          if (!context) return;
+          context.drawImage(video, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(image => {
+            if (active && image) setUrl(source = URL.createObjectURL(image));
+          }, 'image/jpeg', 0.82);
+        } catch { /* Keep the placeholder if this browser cannot draw the frame. */ }
+        finally {
+          release();
+        }
       };
+      video.onerror = release;
       video.src = videoUrl;
-      video.load();
-      video.addEventListener('loadeddata', () => URL.revokeObjectURL(videoUrl), { once: true });
     }).catch(() => { /* Keep the placeholder for unreadable videos. */ });
     return () => {
       active = false;
       if (source) URL.revokeObjectURL(source);
-      if (videoSource) URL.revokeObjectURL(videoSource);
+      releaseDecoder?.();
     };
   }, [scope.roomId, scope.sessionId, id]);
   return <span className="video-cover" aria-hidden="true">
@@ -82,6 +94,8 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   const [syncToast, setSyncToast] = useState(false);
   const [playbackBlocked, setPlaybackBlocked] = useState<HTMLVideoElement>();
   const [playingUrl, setPlayingUrl] = useState<string>();
+  const [mutedUrl, setMutedUrl] = useState<string>();
+  const [timeline, setTimeline] = useState<{ url: string; time: number; duration: number }>();
   const [removing, setRemoving] = useState<string>();
   const [removalPreview, setRemovalPreview] = useState<{ request: VideoSyncRequest; videos: SavedVideo[] }>();
   const input = useRef<HTMLInputElement>(null);
@@ -91,11 +105,16 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   const syncButton = useRef<HTMLButtonElement>(null);
   const pendingPlay = useRef<string | undefined>(undefined);
   const pendingSync = useRef<PendingSync | undefined>(undefined);
+  const localStart = useRef<{ video: HTMLVideoElement; at: number; started: boolean; recovered: boolean } | undefined>(undefined);
+  const audibleFollower = useRef<string | undefined>(undefined);
   const positions = useRef(new Map<string, number>());
   const transferBusy = ['compressing', 'preparing', 'offered', 'incoming', 'transferring'].includes(state.phase);
   const sync = state.sync;
   const playbackId = state.playback?.id;
   const playbackRole = state.playback?.role;
+  // Keep Android playback inline without the browser's native control surface.
+  const inlineControls = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+  const managedControls = inlineControls || playbackRole === 'follower';
   // The host publishes local controls; only the follower may apply remote state.
   const remote = playbackRole === 'follower' ? state.playback?.remote : undefined;
   const remoteVideo = remote && videos.find(video => video.id === remote.video.id && video.sha256 === remote.video.sha256);
@@ -198,6 +217,8 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
 
   const url = source && source.id === selectedId ? source.url : undefined;
   const isPlaying = url !== undefined && url === playingUrl;
+  const isMuted = url !== undefined && url === mutedUrl;
+  const progress = timeline?.url === url ? timeline : undefined;
   const showPlaybackButton = playbackRole !== 'follower' || (remoteVideo?.id === selectedId && remote && !remote.paused && !isPlaying);
   const playbackLabel = isPlaying ? '暂停视频' : '播放视频';
 
@@ -242,18 +263,70 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
   function applyRemotePlayback(video: HTMLVideoElement, snapshot: VideoPlaybackSnapshot) {
     if (!Number.isFinite(video.duration)) return;
     const position = Math.min(video.duration, snapshot.currentTime);
-    if (Math.abs(video.currentTime - position) > (snapshot.paused ? 0.08 : 0.45)) video.currentTime = position;
+    if (!video.seeking && Math.abs(video.currentTime - position) > (snapshot.paused ? 0.08 : 0.45)) video.currentTime = position;
+    // WebViews can reject audible play() without a fresh gesture. Also avoid
+    // taking audio focus from the host when both participants use one device.
+    if (audibleFollower.current !== playbackId) video.muted = true;
     if (snapshot.paused) video.pause();
     else if (video.paused && playbackBlocked !== video) {
       void video.play().catch(cause => {
-        if (cause instanceof DOMException && cause.name === 'NotAllowedError' && player.current === video) setPlaybackBlocked(video);
+        if (player.current !== video) return;
+        if (cause instanceof DOMException && cause.name === 'AbortError') return; // newer remote pause/seek
+        setPlaybackBlocked(video);
+        if (!(cause instanceof DOMException && cause.name === 'NotAllowedError')) setError('本机无法开始同步播放，请点「播放视频」重试。');
       });
     }
   }
 
   function playSelected(video: HTMLVideoElement) {
     pendingPlay.current = undefined;
-    void requestVideoPlayback(video);
+    if (playbackRole === 'follower') {
+      if (remote && !remote.paused) startLocalPlayback(video);
+    }
+    else if (inlineControls) startLocalPlayback(video);
+    else void requestVideoPlayback(video);
+  }
+
+  function startLocalPlayback(video: HTMLVideoElement) {
+    if (!video.paused && !video.ended) return;
+    if (inlineControls && playbackRole !== 'follower') localStart.current = { video, at: performance.now(), started: false, recovered: false };
+    playWithFeedback(video);
+  }
+
+  function playWithFeedback(video: HTMLVideoElement) {
+    // Invoke directly from the trusted click when possible.
+    void video.play().catch(cause => {
+      if (player.current !== video || !video.paused) return;
+      if (cause instanceof DOMException && cause.name === 'AbortError') return; // handled by the pause event
+      setError(cause instanceof DOMException && cause.name === 'NotAllowedError'
+        ? '浏览器阻止了播放，请点「播放视频」，或检查浏览器的视频播放设置。'
+        : '无法播放此视频，请检查浏览器是否支持此视频编码。');
+    });
+  }
+
+  function handleLocalPause(video: HTMLVideoElement) {
+    if (!video.paused) return; // an earlier queued event after playback has already resumed
+    setPlayingUrl(undefined);
+    const start = localStart.current;
+    if (start?.video === video && playbackRole !== 'follower' && !video.ended && !video.error) {
+      // Android owns audio focus and can interrupt even a successful play()
+      // call. Our own pause clears this marker; retry only one early interruption.
+      if (!start.recovered && !video.muted && !document.hidden && performance.now() - start.at < 1200) {
+        start.recovered = true;
+        video.muted = true;
+        setError('播放被中断，已改用静音模式重试。可手动开启声音。');
+        playWithFeedback(video);
+        return;
+      }
+      localStart.current = undefined;
+      setError('浏览器中断了视频播放。若反复发生，请关闭 Via 的外部/系统播放器，或用 Chrome 打开房间。');
+    }
+    publishPlayback(video);
+  }
+
+  function pauseLocally(video = player.current) {
+    localStart.current = undefined;
+    video?.pause();
   }
 
   function togglePlayback() {
@@ -261,16 +334,23 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
     if (!video) return;
     setError('');
     if (!video.paused && !video.ended) {
-      if (playbackRole !== 'follower') video.pause();
-      return;
+      if (playbackRole !== 'follower') pauseLocally(video);
+    } else {
+      startLocalPlayback(video);
     }
-    // Invoke play directly in the trusted button click, before any async work.
-    void video.play().catch(cause => {
-      if (player.current !== video || (cause instanceof DOMException && cause.name === 'AbortError')) return;
-      setError(cause instanceof DOMException && cause.name === 'NotAllowedError'
-        ? '浏览器阻止了播放，请检查 Via 的视频播放设置或用 Chrome 试播。'
-        : '无法播放此视频，请检查浏览器是否支持此视频编码。');
-    });
+  }
+
+  function toggleSound() {
+    const video = player.current;
+    if (!video) return;
+    video.muted = !video.muted;
+    if (playbackRole === 'follower') audibleFollower.current = video.muted ? undefined : playbackId;
+    if (!video.muted) setError('');
+    if (remote && !remote.paused && video.paused) playWithFeedback(video);
+  }
+
+  function updateTimeline(video: HTMLVideoElement) {
+    if (managedControls && url && Number.isFinite(video.duration)) setTimeline({ url, duration: video.duration, time: video.currentTime });
   }
 
   function sizePlayer(video: HTMLVideoElement) {
@@ -357,10 +437,18 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
           onClick={() => { input.current?.click(); }}>上传视频</button>
         <input type="file" accept="video/*,.mp4" multiple aria-label="选择视频" hidden ref={input} disabled={uploadDisabled} onChange={event => {
           const picker = event.currentTarget;
-          const files = Array.from(picker.files ?? []);
-          picker.value = '';
-          if (files.length > 1) void run(() => transfer.shareBatch(files, { compress: true }));
-          else if (files.length === 1) void run(() => transfer.share(files[0], { compress: true }));
+          const selection = picker.files;
+          const files = Array.from(selection ?? []);
+          void run(async () => {
+            try {
+              if (files.length > 1) await transfer.shareBatch(files, { compress: true });
+              else if (files.length === 1) await transfer.share(files[0], { compress: true });
+            } finally {
+              // Keep provider permissions alive until all picker files have
+              // stable local snapshots. Clearing early breaks Android pickers.
+              if (picker.files === selection) picker.value = '';
+            }
+          });
         }} />
         <div className="video-sync-control" ref={syncMenu}>
           <button type="button" ref={syncButton} aria-expanded={syncOpen} aria-controls="video-sync-options"
@@ -389,7 +477,7 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
         <button type="button" className="video-expand" aria-expanded={playerVisible} aria-controls={selected ? 'room-video-player' : 'room-video-list'} onClick={() => {
           if (!selected) { openList(); return; }
           if (playerVisible && playbackRole !== 'follower') {
-            player.current?.pause();
+            pauseLocally();
             pendingPlay.current = undefined;
           }
           setExpanded(!playerVisible);
@@ -418,15 +506,29 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
     {remote && !remote.paused && playbackBlocked && <p className="video-transfer-status" role="status">请点「播放视频」继续同步。</p>}
     {selected && <div className="video-player-area" id="room-video-player" hidden={!playerVisible}>
       {url ? <div className="video-player-frame">
-        <video key={selected.id} ref={player} src={url} controls playsInline preload="metadata" aria-label="视频播放器" title={selected.name}
-          onPlay={event => { setPlayingUrl(url); setPlaybackBlocked(undefined); publishPlayback(event.currentTarget); }}
-          onPlaying={event => publishPlayback(event.currentTarget)}
-          onPause={event => { setPlayingUrl(undefined); publishPlayback(event.currentTarget); }}
+        <video key={selected.id} ref={player} src={url} controls={!managedControls} playsInline preload="metadata" aria-label="视频播放器" title={selected.name}
+          onPlay={event => {
+            if (!event.currentTarget.paused) { setPlayingUrl(url); setPlaybackBlocked(undefined); publishPlayback(event.currentTarget); }
+          }}
+          onPlaying={event => {
+            const start = localStart.current;
+            if (start?.video === event.currentTarget && !start.started) {
+              start.at = performance.now();
+              start.started = true;
+            }
+            publishPlayback(event.currentTarget);
+          }}
+          onPause={event => handleLocalPause(event.currentTarget)}
+          onVolumeChange={event => setMutedUrl(event.currentTarget.muted ? url : undefined)}
           onSeeked={event => publishPlayback(event.currentTarget)}
-          onEnded={event => { setPlayingUrl(undefined); publishPlayback(event.currentTarget); }}
+          onEnded={event => { localStart.current = undefined; setPlayingUrl(undefined); publishPlayback(event.currentTarget); }}
           onEmptied={() => setPlayingUrl(undefined)}
-          onTimeUpdate={event => positions.current.set(selected.id, event.currentTarget.currentTime)} onResize={event => sizePlayer(event.currentTarget)} onLoadedMetadata={event => {
+          onTimeUpdate={event => {
+            positions.current.set(selected.id, event.currentTarget.currentTime);
+            updateTimeline(event.currentTarget);
+          }} onResize={event => sizePlayer(event.currentTarget)} onLoadedMetadata={event => {
             sizePlayer(event.currentTarget);
+            updateTimeline(event.currentTarget);
             const pending = pendingSync.current;
             if (pending?.id === selected.id) { void applyPlayback(event.currentTarget, pending); return; }
             if (remoteVideo?.id === selected.id && remote) { applyRemotePlayback(event.currentTarget, remote); return; }
@@ -442,6 +544,15 @@ export function RoomVideos({ scope, enabled, canShare, transfer, state, onPlayer
         }} />
         {showPlaybackButton && <button type="button" className="video-playback-button" aria-label={playbackLabel} title={playbackLabel}
           onClick={togglePlayback}><span aria-hidden="true">{isPlaying ? 'Ⅱ' : '▶'}</span></button>}
+        {managedControls && <button type="button" className="video-sound-button"
+          onClick={toggleSound}>{isMuted ? '开启声音' : '静音'}</button>}
+        {managedControls && <input className="video-seek" type="range" aria-label="视频进度" min={0}
+          max={progress?.duration ?? 0} step={0.01} value={progress?.time ?? 0}
+          disabled={!progress?.duration || playbackRole === 'follower'} onChange={event => {
+            if (!player.current) return;
+            player.current.currentTime = event.currentTarget.valueAsNumber;
+            updateTimeline(player.current);
+          }} />}
       </div> : <p role="status" className="video-now-playing">正在读取视频…</p>}
     </div>}
     {state.error && <p className="error-text video-error" role="alert">{state.error}</p>}

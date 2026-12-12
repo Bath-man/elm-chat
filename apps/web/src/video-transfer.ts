@@ -65,7 +65,7 @@ type BatchTask = {
   direction: "sending" | "receiving";
   names: string[];
   videos: Video[];
-  files?: readonly File[];
+  files?: (File | undefined)[];
   index: number;
   accepted: boolean;
   abort: AbortController;
@@ -562,6 +562,7 @@ export class VideoTransfer {
     }
     this.batch = null;
     batch.abort.abort();
+    batch.files = undefined;
     if (this.batchTimer) clearTimeout(this.batchTimer);
     this.batchTimer = undefined;
     this.remember(batch.attemptId);
@@ -579,7 +580,7 @@ export class VideoTransfer {
     if (!context) throw new Error("请等待对方上线并建立加密连接");
     const videos = files.map(file => ({ id: generateMessageId(), name: file.name, size: 0, sha256: "" }));
     const batch: BatchTask = { attemptId: generateMessageId(), context: { ...context }, generation: this.generation,
-      direction: "sending", names: files.map(file => file.name), videos, files, index: 0, accepted: false, abort: new AbortController() };
+      direction: "sending", names: files.map(file => file.name), videos, files: [], index: 0, accepted: false, abort: new AbortController() };
     this.batch = batch;
     this.emit({ phase: "preparing", direction: "sending", name: files[0].name, progress: 0 });
     try {
@@ -589,8 +590,20 @@ export class VideoTransfer {
       const existing = await listVideos(this.options.scope);
       if (!this.batchCurrent(batch)) return;
       if (existing.length + files.length > MAX_SAVED_VIDEOS) throw new Error(`本房间最多保存 ${MAX_SAVED_VIDEOS} 个视频，请减少选择或先移除本机视频`);
-      for (const video of batch.videos) await reserveVideo(this.options.scope, video.id, batch.attemptId, storageGeneration);
-      if (!this.batchCurrent(batch)) return;
+      for (const video of batch.videos) {
+        await reserveVideo(this.options.scope, video.id, batch.attemptId, storageGeneration);
+        if (!this.batchCurrent(batch)) { await releaseVideo(this.options.scope, video.id, batch.attemptId); return; }
+      }
+      // Android pickers may revoke provider-backed files after the picker is
+      // cleared or while waiting for consent. Snapshot all selected sources
+      // before offering, but still encode and deliver only one video at a time.
+      // File/Blob snapshots let the browser manage backing storage instead of
+      // retaining an ArrayBuffer for every selected video.
+      for (const file of files) {
+        const buffer = await snapshotVideo(file, VIDEO_MAX_COMPRESSION_INPUT_BYTES);
+        if (!this.batchCurrent(batch)) return;
+        batch.files!.push(new File([buffer], file.name, { type: file.type, lastModified: file.lastModified }));
+      }
       if (!this.batchCurrent(batch) || !await this.checkStorageGeneration(storageGeneration, batch.generation)) return;
       this.armBatch(batch);
       this.emit({ phase: "offered", direction: "sending", name: files[0].name, progress: 0 });
@@ -607,16 +620,15 @@ export class VideoTransfer {
       const file = batch.files?.[batch.index];
       if (!file) throw new Error("无法读取待压缩的视频");
       this.emit({ phase: "compressing", direction: "sending", name: file.name, progress: 0 });
-      let buffer = await snapshotVideo(file, VIDEO_MAX_COMPRESSION_INPUT_BYTES);
-      if (!this.batchCurrent(batch)) return;
-      const result = await compressVideo(new File([buffer], file.name, { type: file.type, lastModified: file.lastModified }), {
+      // No longer retain raw snapshots for videos already being processed.
+      batch.files![batch.index] = undefined;
+      const result = await compressVideo(file, {
         signal: batch.abort.signal,
         onProgress: progress => { if (this.batchCurrent(batch)) this.emit({ phase: "compressing", direction: "sending", name: file.name, progress }); }
       });
       if (!this.batchCurrent(batch)) return;
       if (result.file.size > VIDEO_MAX_BYTES) throw new Error("压缩后仍超过 50 MiB，请先裁剪视频再上传");
-      if (result.compressed) buffer = await snapshotMp4(result.file, VIDEO_MAX_BYTES);
-      else checkMp4Header(buffer);
+      const buffer = await snapshotMp4(result.file);
       const blob = new Blob([buffer], { type: "video/mp4" });
       video = { id: video.id, name: video.name, size: blob.size, sha256: await sha256Base64Url(new Uint8Array(buffer)) };
       if (!this.batchCurrent(batch)) return;

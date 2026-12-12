@@ -105,6 +105,61 @@ describe("encrypted video batches", () => {
     expect(storage.reservations.size).toBe(0);
   });
 
+  it("snapshots every picker file before consent and never rereads an expired source", async () => {
+    const { a, b } = await pair();
+    const files = [movie(100, "one.mp4"), movie(120, "two.mp4")];
+    let pickerAvailable = true;
+    const reads = files.map(file => {
+      const read = file.arrayBuffer.bind(file);
+      return vi.spyOn(file, "arrayBuffer").mockImplementation(() => {
+        if (!pickerAvailable) return Promise.reject(new DOMException("Picker permission expired", "NotReadableError"));
+        return read();
+      });
+    });
+    await a.shareBatch(files, { compress: true });
+    await waitFor(() => b.state.phase === "incoming");
+    pickerAvailable = false;
+    await b.accept();
+    await waitFor(() => a.state.phase === "complete" && b.state.phase === "complete");
+    expect(reads.map(read => read.mock.calls.length)).toEqual([1, 1]);
+    expect(storage.items.size).toBe(4);
+    expect(storage.reservations.size).toBe(0);
+  });
+
+  it("cancels pending picker snapshots without reading later files or offering a batch", async () => {
+    const { a, b, packets } = await pair();
+    const first = movie(100), second = movie(120);
+    const bytes = await first.arrayBuffer();
+    let finish!: (value: ArrayBuffer) => void;
+    const read = vi.spyOn(first, "arrayBuffer").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const laterRead = vi.spyOn(second, "arrayBuffer");
+    const sharing = a.shareBatch([first, second], { compress: true });
+    await waitFor(() => read.mock.calls.length === 1);
+    a.cancel();
+    finish(bytes);
+    await sharing;
+    expect(laterRead).not.toHaveBeenCalled();
+    expect(vi.mocked(compressVideo)).not.toHaveBeenCalled();
+    expect(b.state.phase).toBe("idle");
+    expect(packets.length).toBeLessThanOrEqual(1); // Cancellation is allowed; an offer is not.
+    expect(storage.items.size).toBe(0);
+    expect(storage.reservations.size).toBe(0);
+  });
+
+  it("fails an unreadable selection before asking the receiver and releases all slots", async () => {
+    const { a, b } = await pair();
+    const unreadable = movie(120, "expired.mp4");
+    vi.spyOn(unreadable, "arrayBuffer").mockRejectedValue(new DOMException("Cannot read provider", "NotReadableError"));
+    await a.shareBatch([movie(100), unreadable], { compress: true });
+    expect(a.state.phase).toBe("error");
+    expect(a.state.error).toContain("无法读取所选视频");
+    expect(a.state.batch).toBeUndefined();
+    expect(b.state.phase).toBe("idle");
+    expect(vi.mocked(compressVideo)).not.toHaveBeenCalled();
+    expect(storage.items.size).toBe(0);
+    expect(storage.reservations.size).toBe(0);
+  });
+
   it("starts encoding after consent and delivers the first video before encoding the second", async () => {
     const { a, b } = await pair();
     let receivedBeforeSecond: string[] = [];

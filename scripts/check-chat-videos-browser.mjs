@@ -93,12 +93,12 @@ async function clickPlayControl(page) {
 
 try {
   const fixture = join(tmp, 'test.mp4');
-  execFileSync('ffmpeg', ['-v','error','-f','lavfi','-i','testsrc2=size=320x240:rate=24','-t','6','-an','-c:v','libx264','-threads','2','-pix_fmt','yuv420p','-movflags','+faststart',fixture], {stdio:'inherit'});
+  execFileSync('ffmpeg', ['-v','error','-f','lavfi','-i','testsrc2=size=320x240:rate=24','-f','lavfi','-i','sine=frequency=440','-t','6','-c:v','libx264','-threads','2','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',fixture], {stdio:'inherit'});
   const clip = await readFile(fixture);
   assert.ok(clip.length > 64 * 1024, 'Use a playable multi-chunk MP4');
   browser = await chromium.launch({headless:true, ...(process.env.CHROME_PATH ? {executablePath:process.env.CHROME_PATH} : {})});
   const aliceContext = await browser.newContext({viewport:{width:1100,height:900}});
-  const bobContext = await browser.newContext({viewport:{width:320,height:700},isMobile:true,hasTouch:true});
+  const bobContext = await browser.newContext({viewport:{width:320,height:700},isMobile:true,hasTouch:true,userAgent:'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'});
   const alice = await newPage(aliceContext), bob = await newPage(bobContext);
 
   phase = 'create room and verify top video controls and accessible modal';
@@ -288,7 +288,12 @@ try {
   assert.deepEqual(await batchList.getByRole('listitem').allTextContents(), rejectedNames);
   await button(bob, '拒绝视频').click();
   await button(alice, '上传视频').and(alice.locator(':enabled')).waitFor();
-  await selectBatch(alice, batchNames, clip);
+  const batchPaths = batchNames.map(name => join(tmp, name));
+  for (const path of batchPaths) await copyFile(fixture, path);
+  await alice.getByLabel('选择视频', { exact: true }).setInputFiles(batchPaths);
+  await button(bob, '接收全部视频').waitFor();
+  // Neither the first nor the later item may read the picker source after consent.
+  for (const path of batchPaths) await unlink(path);
   await button(bob, '接收全部视频').click();
   for (const page of [bob, alice]) {
     await open(page);
@@ -304,6 +309,54 @@ try {
   await player(bob).evaluate(element => { element.pause(); element.currentTime = 3; });
   await player(alice).evaluate(element => { element.pause(); element.currentTime = 1; });
   assert.equal(await player(bob).getAttribute('title'), batchNames[0]);
+
+  phase = 'Android inline host survives an early browser interruption';
+  await button(bob, '同步').click();
+  await button(bob, '进度同步').click();
+  await button(alice, '接受同步').click();
+  await button(bob, '同步中').waitFor();
+  await button(alice, '同步中').waitFor();
+  await alice.evaluate(() => {
+    const originalPlay = HTMLMediaElement.prototype.play;
+    window.__restoreVideoPlay = () => { HTMLMediaElement.prototype.play = originalPlay; };
+    HTMLMediaElement.prototype.play = function () {
+      if (this.matches('video[aria-label="视频播放器"]') && !this.muted) {
+        return Promise.reject(new DOMException('Gesture required for audible playback', 'NotAllowedError'));
+      }
+      return originalPlay.call(this);
+    };
+  });
+  await player(bob).evaluate(element => {
+    element.loop = false;
+    element.muted = false;
+    // Inject a native/media-focus interruption after play has actually started.
+    element.addEventListener('playing', () => setTimeout(() => element.pause(), 250), {once: true});
+  });
+  await button(bob, '播放视频').tap();
+  await bob.waitForFunction(() => {
+    const element = document.querySelector('video[aria-label="视频播放器"]');
+    return element && !element.paused && element.muted && element.currentTime > 3.7;
+  });
+  phase = 'follower auto-plays silently under a strict gesture policy';
+  await alice.waitForFunction(() => {
+    const element = document.querySelector('video[aria-label="视频播放器"]');
+    return element?.title === 'batch-private-one.mp4' && element.muted && !element.paused && element.currentTime > 3.3;
+  });
+  await alice.evaluate(() => window.__restoreVideoPlay());
+  await button(alice, '开启声音').click();
+  assert.equal(await player(alice).evaluate(element => element.muted), false);
+  // Switch the host back to audible playback and prove a real user pause isn't reverted.
+  await button(bob, '开启声音').tap();
+  await button(bob, '暂停视频').tap();
+  await alice.waitForFunction(() => document.querySelector('video[aria-label="视频播放器"]')?.paused === true);
+  assert.deepEqual(await player(bob).evaluate(element => [element.paused, element.muted]), [true, false]);
+  await button(bob, '同步中').click();
+  await button(bob, '停止同步').click();
+  await button(alice, '同步').waitFor();
+  // Preserve the subsequent tests' selection.
+  await open(alice);
+  await play(alice, 'alice-private-one.mp4').click();
+  await waitClosed(alice);
 
   phase = 'list sync only removes the copies shown in the confirmation';
   await open(alice);

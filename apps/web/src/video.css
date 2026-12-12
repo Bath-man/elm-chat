@@ -28,6 +28,8 @@
 .video-player-frame { position: relative; width: min(100%, calc(48dvh * var(--video-aspect, 1.7778))); margin-inline: auto; }
 .video-player-frame video { display: block; width: 100%; height: auto; background: #111; }
 .video-player-frame .video-playback-button { position: absolute; inset: 6px auto auto 6px; min-height: 36px; min-width: 36px; padding: 0; border: 1px solid #fff8; border-radius: 8px; color: #fff; background: #111d; }
+.video-player-frame .video-sound-button { position: absolute; inset: 6px 6px auto auto; min-height: 32px; padding: 0 6px; border: 1px solid #fff8; border-radius: 8px; color: #fff; background: #111d; font-size: 12px; }
+.video-seek { display: block; width: 100%; }
 .video-actions button, .video-transfer-status button, .video-delete-confirm button { font-size: 12px; min-height: 28px; padding: 2px 6px; border-radius: 7px; }
 .video-transfer-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 6px 2px; font-size: 12px; line-height: 1.25; }
 .video-transfer-status button { min-height: 26px; padding-inline: 4px; }
